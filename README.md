@@ -118,7 +118,7 @@ Note: `config` is replaced wholesale, not deep-merged — include every key you 
 | `SAKURA_CONFIG` | `C:\ProgramData\SakuraFrpService\config.json` | Launcher config; token is read from here |
 | `SAKURA_LOG_DIR` | `C:\ProgramData\SakuraFrpService\Logs` | Log directory |
 | `SAKURA_SERVICE` | `SakuraFrpService` | Windows service name |
-| `SAKURA_FRPC` | `C:\Program Files\SakuraFrpLauncher\frpc.exe` | frpc path |
+| `SAKURA_PWSH` | auto-detected | PowerShell executable. Default order: `C:\Program Files\PowerShell\7\pwsh.exe` → `7-preview` → `pwsh` on PATH → `powershell.exe` |
 | `SAKURA_API_BASE` | `https://api.natfrp.com/v4` | Cloud API base |
 | `SAKURA_HTTP_TIMEOUT` | `15000` | Per-request timeout in ms |
 
@@ -205,9 +205,17 @@ Singular paths (`/v4/tunnel/*`) operate on one tunnel; plural (`/v4/tunnels`) op
 ## Development
 
 ```bash
-node server.mjs          # run directly in stdio mode
-node --check server.mjs  # syntax check
+npm test             # run all unit tests (27, zero network calls)
+npm run check        # syntax check
+npm start            # run directly in stdio mode
 ```
+
+Tests come in two layers:
+
+- `test/unit.test.mjs` — pure logic: tool registration completeness, tunnel-name rules, cloud payload shape, timestamp precision, schema self-consistency
+- `test/protocol.test.mjs` — JSON-RPC dispatch: initialize / tools/list / error codes / the confirm gate on write tools
+
+CI runs on GitHub Actions across Node 18/20/22 × Ubuntu/Windows — six combinations. A separate `guard` job rejects commits containing hardcoded tokens or real account/tunnel ids.
 
 After editing `server.mjs`, the running MCP child process still holds the old code. In DSH:
 
@@ -217,6 +225,12 @@ plugin_manager action=set_plugin target="include:mcp-sakurafrp" enabled=true
 ```
 
 No need to restart the whole host.
+
+## Known limitations
+
+- **Windows only.** `restart_service` relies on PowerShell's `Restart-Service`, and the default config paths are Windows ones. Service-control tools fail loudly rather than silently on other platforms.
+- **`edit_tunnel` interrupts the tunnel.** It must stop before editing. Other tunnels under the same service are briefly interrupted too, because the service restarts as a whole.
+- **Backups are never pruned.** Each write operation leaves a file in `mcp-backups/`; clean them up manually.
 
 ## License
 

@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }} / ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [18, 20, 22]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Syntax check
+        run: node --check server.mjs
+
+      - name: Run unit tests
+        run: node --test test/
+
+      - name: Smoke test — initialize and tools/list over stdio
+        shell: bash
+        run: |
+          OUT=$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | node server.mjs 2>/dev/null)
+          echo "$OUT"
+          echo "$OUT" | grep -q '"serverInfo"' || { echo "::error::initialize 无响应"; exit 1; }
+          echo "$OUT" | tail -1 > "$RUNNER_TEMP/tools.json"
+          node -e "
+            const fs = require('fs');
+            const r = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/tools.json', 'utf8'));
+            const n = r.result.tools.length;
+            if (n !== 12) { console.error('expected 12 tools, got ' + n); process.exit(1); }
+            console.log('tools: ' + n);
+          "
+
+  guard:
+    name: no committed secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reject hardcoded tokens or real account/tunnel ids
+        shell: bash
+        run: |
+          set -e
+          fail=0
+          # 32 位访问密钥形状的硬编码
+          if grep -rInE "(token|TOKEN)[[:space:]]*[:=][[:space:]]*['\"][A-Za-z0-9]{20,}['\"]" \
+               --include='*.mjs' --include='*.json' . ; then
+            echo "::error::疑似硬编码 token"; fail=1
+          fi
+          # 真实账号 id / 隧道 id 不应出现在源码与测试里
+          if grep -rInE '\b(575560|29944381|29635197|30049[0-9]{3})\b' \
+               --include='*.mjs' --include='*.json' . ; then
+            echo "::error::出现真实账号或隧道 id"; fail=1
+          fi
+          [ "$fail" -eq 0 ] && echo "clean"
+          exit $fail

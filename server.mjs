@@ -18,13 +18,13 @@ import { join, dirname, basename } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 
 const pexec = promisify(execFile);
 
 const CONFIG_PATH = process.env.SAKURA_CONFIG || 'C:\\ProgramData\\SakuraFrpService\\config.json';
 const LOG_DIR = process.env.SAKURA_LOG_DIR || 'C:\\ProgramData\\SakuraFrpService\\Logs';
 const SERVICE_NAME = process.env.SAKURA_SERVICE || 'SakuraFrpService';
-const FRPC_EXE = process.env.SAKURA_FRPC || 'C:\\Program Files\\SakuraFrpLauncher\\frpc.exe';
 const API_BASE = process.env.SAKURA_API_BASE || 'https://api.natfrp.com/v4';
 const HTTP_TIMEOUT_MS = Number(process.env.SAKURA_HTTP_TIMEOUT || 15000);
 const SERVER_VERSION = '1.0.0';
@@ -48,15 +48,26 @@ function getToken() {
 
 function ts() {
   const d = new Date();
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  const p = (n, w = 2) => String(n).padStart(w, '0');
+  return (
+    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-` +
+    `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${p(d.getMilliseconds(), 3)}`
+  );
 }
 
-/** 门禁：改配置前先备份，返回备份绝对路径 */
+let _backupSeq = 0;
+
+/**
+ * 门禁：改配置前先备份，返回备份绝对路径。
+ * 文件名带毫秒 + 进程内序号，避免同一秒内的并发写互相覆盖。
+ */
 function backupConfig() {
   const bakDir = join(dirname(CONFIG_PATH), 'mcp-backups');
   mkdirSync(bakDir, { recursive: true });
-  const target = join(bakDir, `config.${ts()}.json`);
+  let target = join(bakDir, `config.${ts()}.json`);
+  for (let i = 0; existsSync(target) && i < 100; i++) {
+    target = join(bakDir, `config.${ts()}-${++_backupSeq}.json`);
+  }
   copyFileSync(CONFIG_PATH, target);
   return target;
 }
@@ -223,17 +234,49 @@ async function probeHttp(url, timeoutMs = 4000) {
 
 /* ────────────────────────── 服务控制（写） ────────────────────────── */
 
+/**
+ * 找一个可用的 PowerShell。
+ * 优先级：PowerShell 7 绝对路径 → PATH 里的 pwsh → 系统自带 powershell.exe。
+ * 结果缓存，避免每次调用都去碰文件系统。
+ */
+let _pwshCache = null;
 function pwshExe() {
+  if (_pwshCache) return _pwshCache;
   const candidates = [
+    process.env.SAKURA_PWSH,
     'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    'C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe',
     'pwsh.exe',
     'powershell.exe',
-  ];
-  return candidates[0];
+  ].filter(Boolean);
+  for (const c of candidates) {
+    // 绝对路径检查存在性；裸命令名交给 PATH 解析
+    if (!c.includes('\\') && !c.includes('/')) {
+      _pwshCache = c;
+      return c;
+    }
+    try {
+      if (existsSync(c)) {
+        _pwshCache = c;
+        return c;
+      }
+    } catch { /* 权限等问题，继续试下一个 */ }
+  }
+  throw new Error(
+    '找不到 PowerShell。已尝试: ' +
+      candidates.join(', ') +
+      '。可用环境变量 SAKURA_PWSH 显式指定路径。',
+  );
 }
 
 async function serviceStatus() {
-  const r = await sh(pwshExe(), [
+  let exe;
+  try {
+    exe = pwshExe();
+  } catch (e) {
+    return { ok: false, status: null, error: e.message };
+  }
+  const r = await sh(exe, [
     '-NoProfile', '-NonInteractive', '-Command',
     `(Get-Service -Name '${SERVICE_NAME}' -ErrorAction Stop).Status.ToString()`,
   ], 25000);
@@ -243,7 +286,15 @@ async function serviceStatus() {
 
 async function restartService() {
   const before = await serviceStatus();
-  const r = await sh(pwshExe(), [
+
+  let exe;
+  try {
+    exe = pwshExe();
+  } catch (e) {
+    return { ok: false, error: e.message, statusBefore: before.status };
+  }
+
+  const r = await sh(exe, [
     '-NoProfile', '-NonInteractive', '-Command',
     `Restart-Service -Name '${SERVICE_NAME}' -Force -ErrorAction Stop; Start-Sleep -Milliseconds 300; (Get-Service -Name '${SERVICE_NAME}').Status.ToString()`,
   ], 120000);
@@ -311,13 +362,17 @@ async function resolveTunnel(idOrName) {
 /* ────────────────────────── 工具实现 ────────────────────────── */
 
 async function toolListTunnels() {
-  const [tunnels, nodes] = await Promise.all([apiGet('/tunnels'), apiGet('/nodes').catch(() => ({}))]);
+  const [tunnels, nodes, user] = await Promise.all([
+    apiGet('/tunnels'),
+    apiGet('/nodes').catch(() => ({})),
+    apiGet('/user/info').catch(() => null),
+  ]);
   const nodeName = (id) => (nodes && nodes[id] ? nodes[id].name : null) || `node${id}`;
   const cfg = readConfig();
   const auto = new Set(cfg.auto_start_tunnels || []);
   return {
     count: tunnels.length,
-    quota: null,
+    quota: user ? { used: tunnels.length, total: user.tunnels ?? null } : null,
     tunnels: tunnels.map((t) => ({
       ...slim(t),
       nodeName: nodeName(t.node),
@@ -564,7 +619,7 @@ async function toolSetAutoStart(args = {}) {
       reason: 'set_auto_start 是写操作（改 config.json 并重启服务）。确认执行请传 confirm: true。',
     };
   }
-  if (!Array.isArray(args.tunnelIds)) throw new Error('tunnelIds 必须是数组，例如 [29944381, 29635197]');
+  if (!Array.isArray(args.tunnelIds)) throw new Error('tunnelIds 必须是数组，例如 [10000001, 10000002]');
   const all = await apiGet('/tunnels');
   const wanted = args.tunnelIds.map((x) => Number(x));
   const unknown = wanted.filter((id) => !all.some((t) => t.id === id));
@@ -988,7 +1043,7 @@ const TOOLS = [
 
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
-/* ────────────────────────── MCP stdio 循环 ────────────────────────── */
+/* ────────────────────────── MCP stdio 传输 ────────────────────────── */
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
@@ -1049,26 +1104,45 @@ async function handle(msg) {
   if (id !== undefined) fail(id, -32601, `不支持的方法: ${method}`);
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', async (line) => {
-  const text = line.trim();
-  if (!text) return;
-  let msg;
+/* ────────────────────────── MCP stdio 循环 ────────────────────────── */
+
+function startServer() {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', async (line) => {
+    const text = line.trim();
+    if (!text) return;
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON 解析失败' } });
+      return;
+    }
+    try {
+      await handle(msg);
+    } catch (e) {
+      if (msg && msg.id !== undefined) fail(msg.id, -32603, `内部错误: ${e.message}`);
+    }
+  });
+
+  rl.on('close', () => process.exit(0));
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+
+  process.stderr.write(`[sakurafrp-mcp] ready v${SERVER_VERSION} config=${CONFIG_PATH}\n`);
+}
+
+// 只在被直接执行时启动 stdio 循环；被测试 import 时不启动
+const isMain = (() => {
   try {
-    msg = JSON.parse(text);
+    return process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
   } catch {
-    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON 解析失败' } });
-    return;
+    return false;
   }
-  try {
-    await handle(msg);
-  } catch (e) {
-    if (msg && msg.id !== undefined) fail(msg.id, -32603, `内部错误: ${e.message}`);
-  }
-});
+})();
 
-rl.on('close', () => process.exit(0));
-process.on('SIGINT', () => process.exit(0));
-process.on('SIGTERM', () => process.exit(0));
+if (isMain) startServer();
 
-process.stderr.write(`[sakurafrp-mcp] ready v${SERVER_VERSION} config=${CONFIG_PATH}\n`);
+/* ────────────────────────── 测试导出 ────────────────────────── */
+
+export { TOOLS, TOOL_MAP, handle, slim, TUNNEL_NAME_RE, toCloudPayload, ts, probeEndpoint };

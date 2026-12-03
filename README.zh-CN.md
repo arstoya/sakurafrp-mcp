@@ -118,7 +118,7 @@ cd sakurafrp-mcp
 | `SAKURA_CONFIG` | `C:\ProgramData\SakuraFrpService\config.json` | 启动器配置，token 从这里读 |
 | `SAKURA_LOG_DIR` | `C:\ProgramData\SakuraFrpService\Logs` | 日志目录 |
 | `SAKURA_SERVICE` | `SakuraFrpService` | Windows 服务名 |
-| `SAKURA_FRPC` | `C:\Program Files\SakuraFrpLauncher\frpc.exe` | frpc 路径 |
+| `SAKURA_PWSH` | 自动探测 | PowerShell 可执行文件路径。默认顺序：`C:\Program Files\PowerShell\7\pwsh.exe` → `7-preview` → PATH 里的 `pwsh` → `powershell.exe` |
 | `SAKURA_API_BASE` | `https://api.natfrp.com/v4` | 云端 API 根地址 |
 | `SAKURA_HTTP_TIMEOUT` | `15000` | 单次 HTTP 超时（毫秒） |
 
@@ -205,9 +205,17 @@ message TunnelUpdate {
 ## 开发
 
 ```bash
-node server.mjs          # 直接跑，stdio 模式
-node --check server.mjs  # 语法检查
+npm test             # 跑全部单测（27 个，零网络请求）
+npm run check        # 语法检查
+npm start            # 直接跑，stdio 模式
 ```
+
+测试分两层：
+
+- `test/unit.test.mjs` —— 纯逻辑：工具注册完整性、隧道名规则、云端 payload 形状、时间戳精度、schema 自洽性
+- `test/protocol.test.mjs` —— JSON-RPC 分发：initialize / tools/list / 错误码 / 写操作的 confirm 闸门
+
+CI 在 GitHub Actions 上跑 Node 18/20/22 × Ubuntu/Windows 六种组合，另有一个 `guard` job 拒绝提交里出现硬编码 token 或真实账号/隧道 id。
 
 改了 `server.mjs` 之后，运行中的 MCP 子进程还是旧代码。在 DSH 里用：
 
@@ -217,6 +225,12 @@ plugin_manager action=set_plugin target="include:mcp-sakurafrp" enabled=true
 ```
 
 不需要重启整个宿主。
+
+## 已知限制
+
+- **Windows only**。`restart_service` 依赖 PowerShell 的 `Restart-Service`，配置默认路径也是 Windows 的。非 Windows 上调用服务控制类工具会明确报错而不是静默失败。
+- **`edit_tunnel` 会中断隧道**。因为它必须先停再启。改一条隧道时，同一服务下的其他隧道也会随之短暂中断（服务是整体重启的）。
+- **备份不自动清理**。每次写操作在 `mcp-backups/` 留一个文件，需要手动清理。
 
 ## 许可
 
