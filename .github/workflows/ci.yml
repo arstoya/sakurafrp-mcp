@@ -29,8 +29,9 @@ jobs:
         run: node --check server.mjs
 
       - name: Run unit tests
-        # Node 22 起 `node --test <目录>` 不再被接受，必须用 glob 或显式文件列表
-        run: node --test "test/**/*.test.mjs"
+        # 显式列文件：Node 18/20 不展开 glob，Node 22 不接受目录参数。
+        # 只有显式文件列表在 18/20/22 上行为一致。
+        run: node --test test/unit.test.mjs test/protocol.test.mjs
 
       - name: Smoke test — initialize and tools/list over stdio
         shell: bash
