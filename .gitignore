@@ -1,0 +1,17 @@
+node_modules/
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# 本地配置与凭据，绝不提交
+.env
+.env.*
+config.json
+mcp-backups/
+credentials/
+*.token
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
