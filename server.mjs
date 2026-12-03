@@ -1,0 +1,1074 @@
+#!/usr/bin/env node
+/**
+ * sakurafrp MCP server —— 本机 SakuraFrp 启动器的全部操作面
+ *
+ * 传输：stdio（换行分隔 JSON-RPC）
+ * 依赖：零外部依赖，仅 Node 内置模块
+ *
+ * 写操作实现路线（实测结论，见 README）：
+ *   - 云端 api.natfrp.com/v4 只有读端点，start/stop 全部 404
+ *   - frpc.exe 是樱花定制版，拒绝独立运行（打印版权头后退出）
+ *   - 本地 \\.\pipe\SakuraFrpService3 是 gRPC/HTTP2，service 名 /NatfrpService/<Method>，
+ *     ReloadTunnels / UpdateConfig 可用但消息结构未公开
+ *   - 因此启停隧道 = 改 config.json 的 auto_start_tunnels + 重启 Windows 服务（已验证生效）
+ */
+
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, copyFileSync } from 'node:fs';
+import { join, dirname, basename } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createInterface } from 'node:readline';
+
+const pexec = promisify(execFile);
+
+const CONFIG_PATH = process.env.SAKURA_CONFIG || 'C:\\ProgramData\\SakuraFrpService\\config.json';
+const LOG_DIR = process.env.SAKURA_LOG_DIR || 'C:\\ProgramData\\SakuraFrpService\\Logs';
+const SERVICE_NAME = process.env.SAKURA_SERVICE || 'SakuraFrpService';
+const FRPC_EXE = process.env.SAKURA_FRPC || 'C:\\Program Files\\SakuraFrpLauncher\\frpc.exe';
+const API_BASE = process.env.SAKURA_API_BASE || 'https://api.natfrp.com/v4';
+const HTTP_TIMEOUT_MS = Number(process.env.SAKURA_HTTP_TIMEOUT || 15000);
+const SERVER_VERSION = '1.0.0';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ────────────────────────── 配置与凭证 ────────────────────────── */
+
+function readConfig() {
+  if (!existsSync(CONFIG_PATH)) {
+    throw new Error(`配置文件不存在: ${CONFIG_PATH}（用环境变量 SAKURA_CONFIG 指定实际路径）`);
+  }
+  return JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+}
+
+function getToken() {
+  const t = readConfig().token;
+  if (!t) throw new Error(`配置里没有 token 字段: ${CONFIG_PATH}`);
+  return t;
+}
+
+function ts() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/** 门禁：改配置前先备份，返回备份绝对路径 */
+function backupConfig() {
+  const bakDir = join(dirname(CONFIG_PATH), 'mcp-backups');
+  mkdirSync(bakDir, { recursive: true });
+  const target = join(bakDir, `config.${ts()}.json`);
+  copyFileSync(CONFIG_PATH, target);
+  return target;
+}
+
+/* ────────────────────────── 云端 API ────────────────────────── */
+
+async function apiRequest(method, pathAndQuery, body) {
+  const token = getToken();
+  const sep = pathAndQuery.includes('?') ? '&' : '?';
+  const url = `${API_BASE}${pathAndQuery}${sep}token=${encodeURIComponent(token)}`;
+  const init = {
+    method,
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'dsh-sakurafrp-mcp/1.0',
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  };
+  let res;
+  try {
+    res = await fetch(url, init);
+  } catch (e) {
+    throw new Error(`请求 ${method} ${API_BASE}${pathAndQuery} 失败: ${e.message}`);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`API 返回 HTTP ${res.status} ${res.statusText}: ${pathAndQuery} — ${text.slice(0, 300)}`);
+  }
+  if (!text) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`API 返回非 JSON（前 200 字）: ${text.slice(0, 200)}`);
+  }
+  // 云端业务错误也用 200 包着 code/msg
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.code && parsed.code >= 400) {
+    throw new Error(`云端拒绝 (code=${parsed.code}): ${parsed.msg || '(无消息)'}`);
+  }
+  return parsed;
+}
+
+const apiGet = (p) => apiRequest('GET', p);
+const apiPost = (p, body) => apiRequest('POST', p, body);
+
+/* ────────────────────────── 本地探测 ────────────────────────── */
+
+async function sh(cmd, args, timeout = 20000) {
+  try {
+    const { stdout, stderr } = await pexec(cmd, args, {
+      timeout,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+      encoding: 'utf8',
+    });
+    return { ok: true, out: stdout || '', err: stderr || '' };
+  } catch (e) {
+    return { ok: false, out: e.stdout || '', err: e.stderr || e.message };
+  }
+}
+
+async function listProcesses() {
+  const r = await sh('tasklist', ['/FO', 'CSV', '/NH']);
+  const names = ['SakuraFrpService.exe', 'SakuraLauncher.exe', 'frpc.exe'];
+  const result = {};
+  for (const n of names) result[n] = [];
+  if (!r.ok) return { error: r.err || 'tasklist 执行失败', processes: result };
+  for (const line of r.out.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const cols = line.split('","').map((c) => c.replace(/^"|"$/g, '').trim());
+    if (cols.length < 2) continue;
+    const [image, pid] = cols;
+    if (!names.includes(image)) continue;
+    result[image].push({ pid: Number(pid), memKB: Number((cols[4] || '0').replace(/[^\d]/g, '')) });
+  }
+  return { processes: result };
+}
+
+async function listEstablished(pid) {
+  if (!pid) return [];
+  const r = await sh('netstat', ['-ano']);
+  if (!r.ok) return [];
+  const out = [];
+  for (const line of r.out.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length < 5) continue;
+    if (parts[0] !== 'TCP') continue;
+    if (Number(parts[4]) !== pid) continue;
+    if (parts[3] !== 'ESTABLISHED') continue;
+    out.push({ local: parts[1], remote: parts[2], state: parts[3] });
+  }
+  return out;
+}
+
+/**
+ * 探测本地端口。
+ * 隧道 local_port 既可能是明文 HTTP（如 28092→8096），也可能是自签 HTTPS（如 28920→8920），
+ * 所以先按 http 探，失败再按 https 探（放宽证书校验，自签证书不应导致误报不可达）。
+ */
+async function probeEndpoint(host, port, timeoutMs = 3000) {
+  const http = await probeHttp(`http://${host}:${port}/`, timeoutMs);
+  if (http.ok) return { ...http, scheme: 'http' };
+  const https = await probeHttps(`https://${host}:${port}/`, timeoutMs);
+  if (https.ok) return { ...https, scheme: 'https', httpError: http.error };
+  return { ...http, scheme: null, httpsError: https.error };
+}
+
+async function probeHttps(url, timeoutMs = 3000) {
+  // Node 内置 fetch 不支持按请求关闭证书校验，改用 https 模块（自签证书场景）
+  const started = Date.now();
+  const { request } = await import('node:https');
+  return await new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const req = request(url, {
+      method: 'GET',
+      timeout: timeoutMs,
+      rejectUnauthorized: false,
+      headers: { 'User-Agent': 'dsh-sakurafrp-mcp/1.0' },
+    }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { if (body.length < 65536) body += c; });
+      res.on('end', () => {
+        const m = body.match(/<title>([^<]*)<\/title>/i);
+        done({
+          ok: true,
+          status: res.statusCode,
+          ms: Date.now() - started,
+          server: res.headers.server || null,
+          title: m ? m[1].trim() : null,
+        });
+      });
+    });
+    req.on('timeout', () => { req.destroy(new Error(`timeout after ${timeoutMs}ms`)); });
+    req.on('error', (e) => done({ ok: false, error: e.message, ms: Date.now() - started }));
+    req.end();
+  });
+}
+
+async function probeHttp(url, timeoutMs = 4000) {
+  const started = Date.now();
+  try {
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'manual',
+      headers: { 'User-Agent': 'dsh-sakurafrp-mcp/1.0' },
+    });
+    const ms = Date.now() - started;
+    let title = null;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('text/html')) {
+      const body = await res.text().catch(() => '');
+      const m = body.match(/<title>([^<]*)<\/title>/i);
+      if (m) title = m[1].trim();
+    }
+    return { ok: true, status: res.status, ms, server: res.headers.get('server') || null, title };
+  } catch (e) {
+    return { ok: false, error: e.message, ms: Date.now() - started };
+  }
+}
+
+/* ────────────────────────── 服务控制（写） ────────────────────────── */
+
+function pwshExe() {
+  const candidates = [
+    'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    'pwsh.exe',
+    'powershell.exe',
+  ];
+  return candidates[0];
+}
+
+async function serviceStatus() {
+  const r = await sh(pwshExe(), [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `(Get-Service -Name '${SERVICE_NAME}' -ErrorAction Stop).Status.ToString()`,
+  ], 25000);
+  if (!r.ok) return { ok: false, status: null, error: (r.err || r.out || '').trim() };
+  return { ok: true, status: r.out.trim() };
+}
+
+async function restartService() {
+  const before = await serviceStatus();
+  const r = await sh(pwshExe(), [
+    '-NoProfile', '-NonInteractive', '-Command',
+    `Restart-Service -Name '${SERVICE_NAME}' -Force -ErrorAction Stop; Start-Sleep -Milliseconds 300; (Get-Service -Name '${SERVICE_NAME}').Status.ToString()`,
+  ], 120000);
+  if (!r.ok) {
+    return {
+      ok: false,
+      error: (r.err || r.out || 'Restart-Service 失败').trim(),
+      hint: '服务控制需要权限；本会话若为非提升令牌，请以管理员身份重启服务，或改用启动器界面操作。',
+      statusBefore: before.status,
+    };
+  }
+  // 等隧道重新连上（最多 20 秒）
+  const token = (() => { try { return getToken(); } catch { return null; } })();
+  let settled = null;
+  for (let i = 0; i < 10; i++) {
+    await sleep(2000);
+    if (!token) break;
+    try {
+      const tunnels = await apiGet('/tunnels');
+      const auto = new Set(readConfig().auto_start_tunnels || []);
+      const wanted = tunnels.filter((t) => auto.has(t.id));
+      if (wanted.length && wanted.every((t) => t.online)) {
+        settled = { waitedMs: (i + 1) * 2000, tunnels: wanted.map(slim) };
+        break;
+      }
+    } catch {
+      /* 网络抖动，继续等 */
+    }
+  }
+  return { ok: true, statusBefore: before.status, statusAfter: r.out.trim().trim(), settled };
+}
+
+/* ────────────────────────── 隧道解析 ────────────────────────── */
+
+function slim(t) {
+  return {
+    id: t.id,
+    name: t.name,
+    node: t.node,
+    type: t.type,
+    local: `${t.local_ip}:${t.local_port}`,
+    remote: t.remote,
+    online: t.online,
+    status: t.status,
+    statusReason: t.status_reason ?? null,
+    note: t.note || '',
+  };
+}
+
+async function resolveTunnel(idOrName) {
+  const tunnels = await apiGet('/tunnels');
+  const q = String(idOrName).trim();
+  const byId = tunnels.find((t) => String(t.id) === q);
+  if (byId) return { tunnel: byId, all: tunnels };
+  const byName = tunnels.filter((t) => (t.name || '').toLowerCase() === q.toLowerCase());
+  if (byName.length === 1) return { tunnel: byName[0], all: tunnels };
+  if (byName.length > 1) {
+    throw new Error(`隧道名 "${q}" 匹配到多条: ${byName.map((t) => `${t.id}/${t.name}`).join(', ')}；请改用 id`);
+  }
+  throw new Error(
+    `找不到隧道 "${q}"。当前账号下的隧道: ${tunnels.map((t) => `${t.id}=${t.name}`).join(', ') || '(空)'}`,
+  );
+}
+
+/* ────────────────────────── 工具实现 ────────────────────────── */
+
+async function toolListTunnels() {
+  const [tunnels, nodes] = await Promise.all([apiGet('/tunnels'), apiGet('/nodes').catch(() => ({}))]);
+  const nodeName = (id) => (nodes && nodes[id] ? nodes[id].name : null) || `node${id}`;
+  const cfg = readConfig();
+  const auto = new Set(cfg.auto_start_tunnels || []);
+  return {
+    count: tunnels.length,
+    quota: null,
+    tunnels: tunnels.map((t) => ({
+      ...slim(t),
+      nodeName: nodeName(t.node),
+      autoStart: auto.has(t.id),
+    })),
+    note: 'autoStart=true 表示该隧道写在 config.json 的 auto_start_tunnels 里，服务启动时会自动拉起。',
+  };
+}
+
+async function toolUserInfo() {
+  const u = await apiGet('/user/info');
+  const [used, total] = Array.isArray(u.traffic) ? u.traffic : [null, null];
+  return {
+    id: u.id,
+    name: u.name,
+    realnameLevel: u.realname,
+    speed: u.speed,
+    tunnelQuota: u.tunnels,
+    group: u.group ? { name: u.group.name, level: u.group.level, expiresAt: new Date(u.group.expires * 1000).toISOString() } : null,
+    traffic: {
+      usedBytes: used,
+      totalBytes: total,
+      usedGB: used != null ? +(used / 1024 ** 3).toFixed(2) : null,
+      totalGB: total != null ? +(total / 1024 ** 3).toFixed(2) : null,
+      usedPercent: used != null && total ? +((used / total) * 100).toFixed(2) : null,
+    },
+  };
+}
+
+async function toolNodes() {
+  const nodes = await apiGet('/nodes');
+  const list = Object.entries(nodes).map(([id, n]) => ({
+    id: Number(id),
+    name: n.name,
+    host: n.host,
+    description: n.description,
+    ...(n.load !== undefined ? { load: n.load } : {}),
+  }));
+  return { count: list.length, nodes: list };
+}
+
+async function toolLocalStatus() {
+  const procs = await listProcesses();
+  const svc = await serviceStatus();
+  const frpcPids = (procs.processes['frpc.exe'] || []).map((p) => p.pid);
+  const conns = [];
+  for (const pid of frpcPids) {
+    for (const c of await listEstablished(pid)) conns.push({ pid, ...c });
+  }
+  const cfg = (() => { try { return readConfig(); } catch { return {}; } })();
+  const auto = cfg.auto_start_tunnels || [];
+
+  // 本地端口探测：对 auto_start 的隧道做本地回环探测
+  let cloudTunnels = null;
+  try { cloudTunnels = await apiGet('/tunnels'); } catch { /* 离线也能报本地状态 */ }
+
+  const checks = [];
+  if (cloudTunnels) {
+    for (const t of cloudTunnels.filter((x) => auto.includes(x.id))) {
+      const host = t.local_ip === '0.0.0.0' ? '127.0.0.1' : t.local_ip;
+      const probe = await probeEndpoint(host, t.local_port, 3000);
+      checks.push({
+        id: t.id,
+        name: t.name,
+        local: `${host}:${t.local_port}`,
+        cloudOnline: t.online,
+        scheme: probe.scheme ?? null,
+        localReachable: probe.ok === true || probe.status !== undefined,
+        httpStatus: probe.status ?? null,
+        httpServer: probe.server ?? null,
+        title: probe.title ?? null,
+        error: probe.ok ? null : (probe.error ?? probe.httpsError ?? null),
+      });
+    }
+  }
+
+  return {
+    service: { name: SERVICE_NAME, status: svc.status, error: svc.error ?? null },
+    processes: {
+      'SakuraFrpService.exe': procs.processes['SakuraFrpService.exe'] || [],
+      'SakuraLauncher.exe': procs.processes['SakuraLauncher.exe'] || [],
+      'frpc.exe': procs.processes['frpc.exe'] || [],
+    },
+    frpcConnections: conns,
+    nodeConnectionsEstablished: conns.length > 0,
+    autoStartTunnels: auto,
+    webbuiPort: cfg.webui_port ?? null,
+    localChecks: checks,
+    tokenPresent: Boolean(cfg.token),
+    configPath: CONFIG_PATH,
+  };
+}
+
+async function toolLogs(args = {}) {
+  const limit = Math.min(Math.max(Number(args.limit ?? 60) || 60, 1), 2000);
+  const filter = args.tunnel ? String(args.tunnel).toLowerCase() : null;
+
+  if (!existsSync(LOG_DIR)) throw new Error(`日志目录不存在: ${LOG_DIR}`);
+  const files = readdirSync(LOG_DIR)
+    .filter((f) => f.toLowerCase().endsWith('.log'))
+    .map((f) => ({ f, p: join(LOG_DIR, f), m: statSync(join(LOG_DIR, f)).mtimeMs }))
+    .sort((a, b) => b.m - a.m);
+
+  if (!files.length) throw new Error(`日志目录里没有 .log 文件: ${LOG_DIR}`);
+  const latest = files[0];
+  const raw = readFileSync(latest.p, 'utf8');
+  let lines = raw.split(/\r?\n/).filter((l) => l.length > 0);
+  if (filter) lines = lines.filter((l) => l.toLowerCase().includes(filter));
+  const tail = lines.slice(-limit);
+
+  return {
+    file: latest.p,
+    fileMtime: new Date(latest.m).toISOString(),
+    totalMatchingLines: lines.length,
+    returned: tail.length,
+    filter: filter ?? null,
+    lines: tail,
+  };
+}
+
+async function toolStartTunnel(args = {}) {
+  if (args.confirm !== true) {
+    return {
+      refused: true,
+      reason: 'start_tunnel 是写操作（会重启 SakuraFrpService，期间该服务下所有隧道短暂中断）。确认执行请传 confirm: true。',
+    };
+  }
+  const { tunnel } = await resolveTunnel(args.tunnel ?? args.id ?? args.name);
+  const cfg = readConfig();
+  const auto = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
+
+  if (tunnel.online) {
+    return {
+      changed: false,
+      message: `隧道 ${tunnel.id}/${tunnel.name} 已经在线，无需启动。`,
+      tunnel: slim(tunnel),
+    };
+  }
+  if (auto.includes(tunnel.id)) {
+    return {
+      changed: false,
+      message: `隧道 ${tunnel.id}/${tunnel.name} 已在 auto_start_tunnels 中但当前离线；可能正在重连。可用 logs 查看原因，或用 restart_service 强制重拉。`,
+      tunnel: slim(tunnel),
+      autoStartTunnels: auto,
+    };
+  }
+
+  const backup = backupConfig();
+  auto.push(tunnel.id);
+  const next = { ...cfg, auto_start_tunnels: auto };
+  writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 1), 'utf8');
+
+  const restart = await restartService();
+  const after = await apiGet('/tunnels').catch(() => null);
+  const now = after ? after.find((t) => t.id === tunnel.id) : null;
+
+  return {
+    changed: true,
+    action: 'start',
+    tunnelId: tunnel.id,
+    tunnelName: tunnel.name,
+    configBackup: backup,
+    autoStartTunnels: auto,
+    service: restart,
+    onlineNow: now ? now.online : null,
+    verifyHint: now && !now.online ? '云端仍显示离线，请用 logs 查看该隧道最近输出。' : undefined,
+  };
+}
+
+async function toolStopTunnel(args = {}) {
+  if (args.confirm !== true) {
+    return {
+      refused: true,
+      reason: 'stop_tunnel 是写操作（会重启 SakuraFrpService，期间该服务下所有隧道短暂中断）。确认执行请传 confirm: true。',
+    };
+  }
+  const { tunnel } = await resolveTunnel(args.tunnel ?? args.id ?? args.name);
+  const cfg = readConfig();
+  const auto = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
+
+  if (!auto.includes(tunnel.id) && !tunnel.online) {
+    return {
+      changed: false,
+      message: `隧道 ${tunnel.id}/${tunnel.name} 本来就没在运行，也不在 auto_start_tunnels 里。`,
+      tunnel: slim(tunnel),
+      autoStartTunnels: auto,
+    };
+  }
+  if (!auto.includes(tunnel.id) && tunnel.online) {
+    return {
+      changed: false,
+      warning: `隧道 ${tunnel.id}/${tunnel.name} 在线但不在 auto_start_tunnels 里，无法通过配置关闭。它可能是被其他 frpc 实例（手动/SakuraLauncher 界面）拉起的，需要在对应位置停止。`,
+      tunnel: slim(tunnel),
+      autoStartTunnels: auto,
+    };
+  }
+
+  const backup = backupConfig();
+  const nextAuto = auto.filter((id) => id !== tunnel.id);
+  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: nextAuto }, null, 1), 'utf8');
+
+  const restart = await restartService();
+  await sleep(3000);
+  const after = await apiGet('/tunnels').catch(() => null);
+  const now = after ? after.find((t) => t.id === tunnel.id) : null;
+
+  return {
+    changed: true,
+    action: 'stop',
+    tunnelId: tunnel.id,
+    tunnelName: tunnel.name,
+    configBackup: backup,
+    autoStartTunnels: nextAuto,
+    service: restart,
+    onlineNow: now ? now.online : null,
+    verifyHint: now && now.online ? '云端仍显示在线，可能有 frpc 未随服务重启退出；检查 frpc 进程数。' : undefined,
+  };
+}
+
+async function toolRestartService(args = {}) {
+  if (args.confirm !== true) {
+    return {
+      refused: true,
+      reason: 'restart_service 是写操作（该服务下所有隧道短暂中断）。确认执行请传 confirm: true。',
+    };
+  }
+  const backup = backupConfig();
+  const restart = await restartService();
+  const after = await apiGet('/tunnels').catch(() => null);
+  return {
+    changed: true,
+    action: 'restart_service',
+    serviceName: SERVICE_NAME,
+    configBackup: backup,
+    service: restart,
+    tunnelsNow: after ? after.map((t) => ({ id: t.id, name: t.name, online: t.online })) : null,
+  };
+}
+
+async function toolSetAutoStart(args = {}) {
+  if (args.confirm !== true) {
+    return {
+      refused: true,
+      reason: 'set_auto_start 是写操作（改 config.json 并重启服务）。确认执行请传 confirm: true。',
+    };
+  }
+  if (!Array.isArray(args.tunnelIds)) throw new Error('tunnelIds 必须是数组，例如 [29944381, 29635197]');
+  const all = await apiGet('/tunnels');
+  const wanted = args.tunnelIds.map((x) => Number(x));
+  const unknown = wanted.filter((id) => !all.some((t) => t.id === id));
+  if (unknown.length) throw new Error(`这些隧道 id 不在当前账号下: ${unknown.join(', ')}`);
+
+  const cfg = readConfig();
+  const backup = backupConfig();
+  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: wanted }, null, 1), 'utf8');
+  const restart = await restartService();
+  await sleep(2000);
+  const after = await apiGet('/tunnels').catch(() => null);
+  return {
+    changed: true,
+    action: 'set_auto_start',
+    previous: cfg.auto_start_tunnels || [],
+    now: wanted,
+    configBackup: backup,
+    service: restart,
+    tunnelsNow: after ? after.map((t) => ({ id: t.id, name: t.name, online: t.online })) : null,
+  };
+}
+
+/* ────────────────────────── 隧道增删改（写） ────────────────────────── */
+
+const TUNNEL_NAME_RE = /^[A-Za-z0-9_]{3,20}$/;
+
+/** 云端创建/编辑要求整体提交，这里把对象收敛成 API 认识的形状 */
+function toCloudPayload(t) {
+  const p = {
+    id: t.id,
+    name: t.name,
+    type: t.type,
+    node: t.node,
+    local_ip: t.local_ip,
+    local_port: t.local_port,
+    remote: t.remote === undefined || t.remote === null ? '' : String(t.remote),
+    note: t.note ?? '',
+    extra: t.extra ?? '',
+  };
+  if (p.id === undefined) delete p.id;
+  return p;
+}
+
+/**
+ * 停隧道：从 config.json 的 auto_start_tunnels 移除 + 重启服务。
+ * 返回原 auto_start_tunnels，供调用方回滚。
+ */
+async function detachTunnel(id) {
+  const cfg = readConfig();
+  const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
+  if (!before.includes(id)) {
+    return { changed: false, previous: before, current: before };
+  }
+  const backup = backupConfig();
+  const next = before.filter((x) => x !== id);
+  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: next }, null, 1), 'utf8');
+  const restart = await restartService();
+  return { changed: true, previous: before, current: next, configBackup: backup, service: restart };
+}
+
+/** 挂隧道：加回 auto_start_tunnels + 重启服务 */
+async function attachTunnel(id, previousAuto) {
+  const cfg = readConfig();
+  const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
+  const target = previousAuto ? [...new Set([...before, ...previousAuto])] : [...new Set([...before, id])];
+  const backup = backupConfig();
+  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: target }, null, 1), 'utf8');
+  const restart = await restartService();
+  return { changed: true, previous: before, current: target, configBackup: backup, service: restart };
+}
+
+/** 等云端把某条隧道标成 online，最多 attempts*interval ms */
+async function waitForOnline(id, { attempts = 10, intervalMs = 2000 } = {}) {
+  for (let i = 0; i < attempts; i++) {
+    await sleep(intervalMs);
+    try {
+      const all = await apiGet('/tunnels');
+      const t = all.find((x) => x.id === id);
+      if (t?.online) return { online: true, waitedMs: (i + 1) * intervalMs, tunnel: slim(t) };
+    } catch {
+      /* 网络抖动继续等 */
+    }
+  }
+  return { online: false, waitedMs: attempts * intervalMs };
+}
+
+async function toolCreateTunnel(args = {}) {
+  if (args.confirm !== true) {
+    return { refused: true, reason: 'create_tunnel 会在账号下新建一条隧道（占用隧道额度）。确认执行请传 confirm: true。' };
+  }
+  const name = String(args.name ?? '').trim();
+  if (!TUNNEL_NAME_RE.test(name)) {
+    throw new Error(`隧道名不合法: "${name}"。要求 3-20 个字符，只能用字母、数字和下划线。`);
+  }
+  const type = String(args.type ?? 'tcp').toLowerCase();
+  if (!['tcp', 'udp', 'http', 'https'].includes(type)) {
+    throw new Error(`type 必须是 tcp / udp / http / https 之一，收到 "${args.type}"`);
+  }
+  if (args.node === undefined || args.node === null) throw new Error('缺少 node（节点 id，可用 nodes 工具查）');
+  if (!args.local_ip) throw new Error('缺少 local_ip');
+  if (args.local_port === undefined || args.local_port === null) throw new Error('缺少 local_port');
+
+  const payload = {
+    name,
+    type,
+    node: Number(args.node),
+    local_ip: String(args.local_ip),
+    local_port: Number(args.local_port),
+  };
+  if (args.remote !== undefined && args.remote !== null && String(args.remote) !== '') {
+    payload.remote = String(args.remote);
+  }
+  if (args.note) payload.note = String(args.note);
+  if (args.extra) payload.extra = String(args.extra);
+
+  const created = await apiPost('/tunnels', payload);
+
+  // 云端返回体可能夹带 important_warning_for_ai 之类的提示字段，单独摘出来
+  const { important_warning_for_ai, ...rest } = created || {};
+
+  // 与既有行为保持一致：新建后默认启动，除非明确 start:false
+  let started = null;
+  if (args.start !== false && rest.id) {
+    try {
+      started = await attachTunnel(rest.id, null);
+    } catch (e) {
+      started = { changed: false, error: e.message };
+    }
+  }
+
+  return {
+    created: true,
+    tunnel: {
+      id: rest.id,
+      name: rest.name,
+      type: rest.type,
+      node: rest.node,
+      local: `${rest.local_ip}:${rest.local_port}`,
+      remote: rest.remote,
+      note: rest.note,
+    },
+    autoStarted: args.start !== false,
+    start: started,
+    ...(important_warning_for_ai ? { cloudWarning: String(important_warning_for_ai).slice(0, 600) } : {}),
+  };
+}
+
+async function toolEditTunnel(args = {}) {
+  if (args.confirm !== true) {
+    return {
+      refused: true,
+      reason:
+        'edit_tunnel 是写操作：会停隧道 → 改云端配置 → 重新启动 → 验证。期间该隧道会短暂中断。确认执行请传 confirm: true。',
+    };
+  }
+  const { tunnel } = await resolveTunnel(args.tunnel ?? args.id ?? args.name);
+
+  const patchKeys = ['name', 'type', 'node', 'local_ip', 'local_port', 'remote', 'note', 'extra'];
+  const provided = patchKeys.filter((k) => args[k] !== undefined);
+  if (!provided.length) {
+    throw new Error(`没有要改的字段。可改的字段: ${patchKeys.join(', ')}`);
+  }
+  if (args.name !== undefined && !TUNNEL_NAME_RE.test(String(args.name).trim())) {
+    throw new Error(`隧道名不合法: "${args.name}"。要求 3-20 个字符，只能用字母、数字和下划线。`);
+  }
+
+  // 合并：以云端当前值为底，只覆盖显式传入的字段
+  const merged = toCloudPayload({ ...tunnel, ...Object.fromEntries(provided.map((k) => [k, args[k]])) });
+  const before = toCloudPayload(tunnel);
+
+  const steps = [];
+
+  // ── 步骤 1：先停（这是关键，在线改不会生效）
+  const detach = await detachTunnel(tunnel.id);
+  steps.push({ step: 'stop', ...detach });
+
+  // ── 步骤 2：改云端配置
+  let editResult;
+  try {
+    editResult = await apiPost('/tunnel/edit', merged);
+    steps.push({ step: 'edit', ok: true, response: editResult });
+  } catch (e) {
+    steps.push({ step: 'edit', ok: false, error: e.message });
+    // 改失败：把隧道恢复成原状
+    const rollback = await attachTunnel(tunnel.id, detach.previous);
+    steps.push({ step: 'rollback', ...rollback });
+    throw new Error(`修改配置失败，已回滚 auto_start: ${e.message}`);
+  }
+
+  // ── 步骤 3：重新启动
+  const attach = await attachTunnel(tunnel.id, detach.previous);
+  steps.push({ step: 'start', ...attach });
+
+  // ── 步骤 4：验证真的起来了
+  const verify = await waitForOnline(tunnel.id);
+  steps.push({ step: 'verify', ...(verify.online ? { online: true, waitedMs: verify.waitedMs } : { online: false, waitedMs: verify.waitedMs }) });
+
+  // 云端读回，确认字段真的落了
+  let after = null;
+  try {
+    const all = await apiGet('/tunnels');
+    const t = all.find((x) => x.id === tunnel.id);
+    if (t) after = slim(t);
+  } catch { /* ignore */ }
+
+  const changedFields = provided.filter((k) => String(before[k] ?? '') !== String(merged[k] ?? ''));
+
+  return {
+    changed: changedFields.length > 0,
+    tunnelId: tunnel.id,
+    tunnelName: merged.name,
+    changedFields,
+    before,
+    after,
+    steps,
+    verification: {
+      online: verify.online,
+      note: verify.online
+        ? '隧道已在线。注意 online 只说明 frpc 活着，若要确认端口真的在转发，请用 local_status 或直接访问目标地址。'
+        : '隧道未在预期时间内上线，请用 logs 查看该隧道最近输出。',
+    },
+  };
+}
+
+async function toolDeleteTunnel(args = {}) {
+  if (args.confirm !== true) {
+    return {
+      refused: true,
+      reason: 'delete_tunnel 会永久删除隧道（不可恢复，公网入口立即失效）。确认执行请传 confirm: true。',
+    };
+  }
+  const { tunnel } = await resolveTunnel(args.tunnel ?? args.id ?? args.name);
+
+  // 双保险：传了 confirm 还要名字对得上，防止 id 抄错删错
+  if (args.name !== undefined && String(args.name) !== tunnel.name) {
+    throw new Error(`名字不匹配，拒绝删除。当前 id=${tunnel.id} 的隧道名是 "${tunnel.name}"，你给的是 "${args.name}"。`);
+  }
+
+  const steps = [];
+  // 先停再删，避免删完 frpc 还挂着已经不存在的东西
+  const detach = await detachTunnel(tunnel.id);
+  steps.push({ step: 'stop', ...detach });
+
+  let del;
+  try {
+    // 注意：ids 必须是字符串，传数组会让服务端 Java 层抛 ClassCastException
+    del = await apiPost('/tunnel/delete', { ids: String(tunnel.id) });
+    steps.push({ step: 'delete', ok: true, response: del });
+  } catch (e) {
+    steps.push({ step: 'delete', ok: false, error: e.message });
+    const rollback = await attachTunnel(tunnel.id, detach.previous);
+    steps.push({ step: 'rollback', ...rollback });
+    throw new Error(`删除失败，已回滚 auto_start: ${e.message}`);
+  }
+
+  const deletedOk = Array.isArray(del?.deleted) && del.deleted.includes(tunnel.id);
+  return {
+    deleted: deletedOk,
+    tunnelId: tunnel.id,
+    tunnelName: tunnel.name,
+    steps,
+    ...(deletedOk ? {} : { warning: '云端返回未包含该 id，请用 list_tunnels 复查是否真的删掉了。' }),
+  };
+}
+
+
+
+const TOOLS = [
+  {
+    name: 'list_tunnels',
+    description: '列出 SakuraFrp 账号下的全部隧道（含节点名、本地/远端端口、在线状态、是否开机自启）。只读。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: toolListTunnels,
+  },
+  {
+    name: 'user_info',
+    description: '账户信息：流量用量与配额、限速、隧道数配额、实名等级、VIP 到期时间。只读。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: toolUserInfo,
+  },
+  {
+    name: 'nodes',
+    description: '列出全部可用节点（含 host 与说明）。只读。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: toolNodes,
+  },
+  {
+    name: 'local_status',
+    description: '本机状态：SakuraFrpService / SakuraLauncher / frpc 进程存活、frpc 与节点的 TCP 连接、当前 auto_start_tunnels、各隧道本地端口是否真的可访问、WebUI 端口。只读。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    handler: toolLocalStatus,
+  },
+  {
+    name: 'logs',
+    description: '读取 SakuraFrpService 最新日志文件的尾部若干行，可按隧道名过滤。只读。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: '返回行数，默认 60，范围 1-2000' },
+        tunnel: { type: 'string', description: '按隧道名过滤（不区分大小写），如 jellyfin' },
+      },
+      additionalProperties: false,
+    },
+    handler: toolLogs,
+  },
+  {
+    name: 'start_tunnel',
+    description: '启动指定隧道（按 id 或 name）。写操作：把隧道加入 auto_start_tunnels 并重启 SakuraFrpService，服务下所有隧道会短暂中断。必须传 confirm: true。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tunnel: { type: ['string', 'number'], description: '隧道 id 或隧道名' },
+        confirm: { type: 'boolean', description: '确认执行写操作' },
+      },
+      required: ['tunnel'],
+      additionalProperties: false,
+    },
+    handler: toolStartTunnel,
+  },
+  {
+    name: 'stop_tunnel',
+    description: '停止指定隧道（按 id 或 name）。写操作：把隧道从 auto_start_tunnels 移除并重启服务。必须传 confirm: true。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tunnel: { type: ['string', 'number'], description: '隧道 id 或隧道名' },
+        confirm: { type: 'boolean', description: '确认执行写操作' },
+      },
+      required: ['tunnel'],
+      additionalProperties: false,
+    },
+    handler: toolStopTunnel,
+  },
+  {
+    name: 'restart_service',
+    description: '重启 Windows 服务 SakuraFrpService（该服务下所有隧道短暂中断后自动恢复）。必须传 confirm: true。',
+    inputSchema: {
+      type: 'object',
+      properties: { confirm: { type: 'boolean', description: '确认执行写操作' } },
+      additionalProperties: false,
+    },
+    handler: toolRestartService,
+  },
+  {
+    name: 'set_auto_start',
+    description: '整体设置 auto_start_tunnels 并重启服务（用于一次性打开/关闭多条）。必须传 confirm: true。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tunnelIds: { type: 'array', items: { type: 'number' }, description: '要开机自启的隧道 id 列表（其余会被关掉）' },
+        confirm: { type: 'boolean', description: '确认执行写操作' },
+      },
+      required: ['tunnelIds'],
+      additionalProperties: false,
+    },
+    handler: toolSetAutoStart,
+  },
+  {
+    name: 'create_tunnel',
+    description:
+      '在账号下新建一条隧道。写操作，占用隧道额度，必须传 confirm: true。name 要求 3-20 字符仅字母数字下划线；remote 留空则自动分配远端端口。默认创建后即启动（start:false 可关）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: '隧道名，3-20 字符，只能字母数字下划线' },
+        type: { type: 'string', description: 'tcp / udp / http / https，默认 tcp' },
+        node: { type: 'number', description: '节点 id，可用 nodes 工具查' },
+        local_ip: { type: 'string', description: '本地地址，通常是 127.0.0.1' },
+        local_port: { type: 'number', description: '本地端口' },
+        remote: { type: 'string', description: '远端端口；留空自动分配' },
+        note: { type: 'string', description: '备注' },
+        extra: { type: 'string', description: '附加信息' },
+        start: { type: 'boolean', description: '创建后是否立即启动，默认 true' },
+        confirm: { type: 'boolean', description: '确认执行写操作' },
+      },
+      required: ['name', 'node', 'local_ip', 'local_port'],
+      additionalProperties: false,
+    },
+    handler: toolCreateTunnel,
+  },
+  {
+    name: 'edit_tunnel',
+    description:
+      '修改已有隧道配置。写操作，必须传 confirm: true。严格按「停隧道 → 改云端配置 → 重新启动 → 验证上线」四步执行：在线直接改云端不会生效，frpc 不会热重载配置。只覆盖显式传入的字段，其余沿用云端当前值。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tunnel: { type: ['string', 'number'], description: '隧道 id 或隧道名' },
+        name: { type: 'string', description: '新隧道名（3-20 字符字母数字下划线）' },
+        type: { type: 'string', description: 'tcp / udp / http / https' },
+        node: { type: 'number', description: '新节点 id' },
+        local_ip: { type: 'string', description: '新本地地址' },
+        local_port: { type: 'number', description: '新本地端口' },
+        remote: { type: 'string', description: '新远端端口' },
+        note: { type: 'string', description: '备注' },
+        extra: { type: 'string', description: '附加信息' },
+        confirm: { type: 'boolean', description: '确认执行写操作' },
+      },
+      required: ['tunnel'],
+      additionalProperties: false,
+    },
+    handler: toolEditTunnel,
+  },
+  {
+    name: 'delete_tunnel',
+    description:
+      '永久删除隧道。写操作，必须传 confirm: true。不可恢复，公网入口立即失效。会先停隧道再删除，删除失败自动回滚。可额外传 name 做二次校验防止删错。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tunnel: { type: ['string', 'number'], description: '隧道 id 或隧道名' },
+        name: { type: 'string', description: '可选：隧道名二次校验，不匹配则拒绝删除' },
+        confirm: { type: 'boolean', description: '确认执行写操作' },
+      },
+      required: ['tunnel'],
+      additionalProperties: false,
+    },
+    handler: toolDeleteTunnel,
+  },
+];
+
+const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+
+/* ────────────────────────── MCP stdio 循环 ────────────────────────── */
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\n');
+}
+
+function ok(id, result) {
+  send({ jsonrpc: '2.0', id, result });
+}
+
+function fail(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, ...(data !== undefined ? { data } : {}) } });
+}
+
+async function handle(msg) {
+  const { id, method, params } = msg;
+
+  if (method === 'initialize') {
+    ok(id, {
+      protocolVersion: params?.protocolVersion || '2024-11-05',
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: { name: 'sakurafrp', version: SERVER_VERSION },
+      instructions:
+        'SakuraFrp 启动器控制面。只读工具直接调用；start_tunnel / stop_tunnel / restart_service / set_auto_start 会重启 Windows 服务（所有隧道短暂中断），需要 confirm: true。',
+    });
+    return;
+  }
+
+  if (method === 'notifications/initialized' || method === 'initialized') return;
+  if (method === 'ping') { ok(id, {}); return; }
+
+  if (method === 'tools/list') {
+    ok(id, {
+      tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+    });
+    return;
+  }
+
+  if (method === 'tools/call') {
+    const name = params?.name;
+    const args = params?.arguments || {};
+    const tool = TOOL_MAP.get(name);
+    if (!tool) { fail(id, -32602, `未知工具: ${name}`); return; }
+    try {
+      const result = await tool.handler(args);
+      ok(id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
+    } catch (e) {
+      ok(id, {
+        content: [{ type: 'text', text: JSON.stringify({ error: e.message }, null, 2) }],
+        isError: true,
+      });
+    }
+    return;
+  }
+
+  if (method === 'resources/list') { ok(id, { resources: [] }); return; }
+  if (method === 'prompts/list') { ok(id, { prompts: [] }); return; }
+
+  if (id !== undefined) fail(id, -32601, `不支持的方法: ${method}`);
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  const text = line.trim();
+  if (!text) return;
+  let msg;
+  try {
+    msg = JSON.parse(text);
+  } catch {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'JSON 解析失败' } });
+    return;
+  }
+  try {
+    await handle(msg);
+  } catch (e) {
+    if (msg && msg.id !== undefined) fail(msg.id, -32603, `内部错误: ${e.message}`);
+  }
+});
+
+rl.on('close', () => process.exit(0));
+process.on('SIGINT', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
+
+process.stderr.write(`[sakurafrp-mcp] ready v${SERVER_VERSION} config=${CONFIG_PATH}\n`);
