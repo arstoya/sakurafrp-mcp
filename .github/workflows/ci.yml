@@ -29,26 +29,39 @@ jobs:
         run: node --check server.mjs
 
       - name: Run unit tests
-        # 显式列文件：Node 18/20 不展开 glob，Node 22 不接受目录参数。
-        # 只有显式文件列表在 18/20/22 上行为一致。
-        run: node --test test/unit.test.mjs test/protocol.test.mjs
+        # 显式列文件：Node 18/20 不展开 glob。
+        # write.test.mjs 用临时目录 + stub fetch + 假服务名，不碰真实配置或服务。
+        run: node --test test/unit.test.mjs test/protocol.test.mjs test/write.test.mjs
 
-      - name: Smoke test — initialize and tools/list over stdio
+      - name: Smoke test — initialize, tools/list, and an error path
         shell: bash
         run: |
+          # 第三帧用 logs 指向不存在的目录，触发 tools/call 的错误包装分支。
+          # 该分支是同步完成的，不会被 stdin close 竞态吞掉。
           OUT=$(printf '%s\n' \
             '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-            | node server.mjs 2>/dev/null)
+            '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"logs","arguments":{"limit":5}}}' \
+            | SAKURA_LOG_DIR="$RUNNER_TEMP/no-such-logdir" node server.mjs 2>/dev/null)
           echo "$OUT"
           echo "$OUT" | grep -q '"serverInfo"' || { echo "::error::initialize 无响应"; exit 1; }
-          echo "$OUT" | tail -1 > "$RUNNER_TEMP/tools.json"
+          echo "$OUT" | sed -n '2p' > "$RUNNER_TEMP/tools.json"
           node -e "
             const fs = require('fs');
             const r = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/tools.json', 'utf8'));
             const n = r.result.tools.length;
             if (n !== 12) { console.error('expected 12 tools, got ' + n); process.exit(1); }
             console.log('tools: ' + n);
+          "
+          # 错误分支必须回 isError:true 且带 error 文本
+          echo "$OUT" | sed -n '3p' | node -e "
+            let s=''; process.stdin.on('data',d=>s+=d).on('end',()=>{
+              const r = JSON.parse(s);
+              if (r.result?.isError !== true) { console.error('logs 失败时应有 isError'); process.exit(1); }
+              const p = JSON.parse(r.result.content[0].text);
+              if (!p.error) { console.error('错误结果里应有 error 字段'); process.exit(1); }
+              console.log('error path ok: ' + p.error.slice(0, 60));
+            });
           "
 
   guard:
@@ -60,17 +73,27 @@ jobs:
       - name: Reject hardcoded tokens or real account/tunnel ids
         shell: bash
         run: |
-          set -e
           fail=0
-          # 32 位访问密钥形状的硬编码
-          if grep -rInE "(token|TOKEN)[[:space:]]*[:=][[:space:]]*['\"][A-Za-z0-9]{20,}['\"]" \
-               --include='*.mjs' --include='*.json' . ; then
+          # 32 位访问密钥形状的硬编码。要覆盖三种常见写法：
+          #   const TOKEN = "..."
+          #   "token": "..."          （JSON 键，注意键名后有引号再冒号）
+          #   token: "..."            （YAML / JS 对象字面量）
+          # 字符集包含 - _ + / =，因为访问密钥可能是 base64 形状。
+          # 排除 test 目录：fixture 里的假 token 不应触发告警。
+          if grep -rInE '["'"'"']?(token|TOKEN|apiKey|api_key)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"'][A-Za-z0-9_+/=-]{20,}["'"'"']' \
+               --include='*.mjs' --include='*.json' --include='*.yml' --include='*.md' \
+               --exclude-dir=test --exclude-dir=node_modules --exclude='ci.yml' . ; then
             echo "::error::疑似硬编码 token"; fail=1
           fi
-          # 真实账号 id / 隧道 id 不应出现在源码与测试里
+          # 真实账号 id / 隧道 id 不应出现在任何随仓库分发的文件里（含 README）
+          # 排除 ci.yml 自身：这个正则就写在本文件里，不排除会自我命中
           if grep -rInE '\b(575560|29944381|29635197|30049[0-9]{3})\b' \
-               --include='*.mjs' --include='*.json' . ; then
+               --include='*.mjs' --include='*.json' --include='*.md' --include='*.yml' --include='*.txt' \
+               --exclude-dir=node_modules --exclude='ci.yml' . ; then
             echo "::error::出现真实账号或隧道 id"; fail=1
           fi
-          [ "$fail" -eq 0 ] && echo "clean"
-          exit $fail
+          if [ "$fail" -eq 0 ]; then
+            echo "clean"
+          else
+            exit 1
+          fi

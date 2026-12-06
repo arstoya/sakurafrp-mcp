@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/unit.test.mjs test/protocol.test.mjs",
+    "test": "node --test test/unit.test.mjs test/protocol.test.mjs test/write.test.mjs",
     "check": "node --check server.mjs"
   },
   "keywords": [

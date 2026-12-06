@@ -16,7 +16,7 @@ SakuraFrp 的隧道配置只存在于云端控制台。想改一条隧道的本�
 |---|---|---|
 | 在线改配置不生效 | `POST /v4/tunnel/edit` 返回 `{}`，云端字段也变了，但 frpc 仍跑旧配置 | `edit_tunnel` 强制「停 → 改 → 启 → 验证」四步 |
 | `online: true` 会骗人 | 只说明 frpc 活着，不代表用上了新配置 | 验证必须看公网实际响应，不能只看云端字段 |
-| `ids` 必须传字符串 | 传 `[30049061]` 触发服务端 `ClassCastException` | 统一 `String(id)` |
+| `ids` 必须传字符串 | 传 `[12345678]` 触发服务端 `ClassCastException` | 统一 `String(id)` |
 | 单数/复数路径分工不同 | `/v4/tunnels` 创建，`/v4/tunnel/edit` 单条操作 | 按实际路径调用 |
 | 本地 gRPC 的 `UpdateTunnel` 有副作用 | 会清空 `auto_start_tunnels`，隧道直接掉线 | 不暴露该能力 |
 
@@ -27,10 +27,10 @@ SakuraFrp 的隧道配置只存在于云端控制台。想改一条隧道的本�
 | 工具 | 说明 |
 |---|---|
 | `list_tunnels` | 隧道列表：id/name/node/节点名/type/本地/远端/在线状态/是否自启 |
-| `user_info` | 流量用量与配额、限速、隧道数配额、实名等级、VIP 到期 |
+| `user_info` | 流量用量与配额、限速、隧道数配额、实名等级、用户组到期时间 |
 | `nodes` | 全部可用节点，含 host 与说明 |
 | `local_status` | 三进程存活、frpc 的 TCP 连接、`auto_start_tunnels`、本地端口探测（自动识别 http/https） |
-| `logs` | 启动器日志尾部 N 行，可按隧道名过滤 |
+| `logs` | 启动器日志尾部（默认 60 行，上限 2000），可按隧道名过滤。只读最新一个日志文件 |
 
 ### 写操作（全部需要 `confirm: true`）
 
@@ -40,11 +40,11 @@ SakuraFrp 的隧道配置只存在于云端控制台。想改一条隧道的本�
 | `edit_tunnel` | 修改隧道。严格四步：停 → 改 → 启 → 验证 |
 | `delete_tunnel` | 删除隧道。先停再删，失败自动回滚，可传 `name` 二次校验 |
 | `start_tunnel` | 启动隧道（加入 `auto_start_tunnels` 并重启服务） |
-| `stop_tunnel` | 停止隧道 |
+| `stop_tunnel` | 停止隧道。服务重启后会额外等待约 3 秒再复查云端状态 |
 | `restart_service` | 重启 `SakuraFrpService` |
 | `set_auto_start` | 整体替换 `auto_start_tunnels` |
 
-所有写操作在执行前会把配置备份到同目录的 `mcp-backups/`。
+所有改动 `auto_start_tunnels` 的写操作会在执行前把 `config.json` 备份到同目录的 `mcp-backups/`。注意 `create_tunnel` / `delete_tunnel` 改的是云端数据——本地备份恢复不了被删的隧道，只有 `auto_start_tunnels` 这一项可回滚。
 
 ## 安装
 
@@ -154,7 +154,7 @@ frpc 的配置在进程启动时读入，云端 `edit` 只改数据库记录，�
 
 ## 协议细节（供二次开发）
 
-本地命名管道 `\\.\pipe\SakuraFrpService3` 是 gRPC over HTTP/2，但 **server reflection 未注册**。从二进制提取出的完整 proto：
+本地命名管道 `\\.\pipe\SakuraFrpService3` 是 gRPC over HTTP/2，但 **server reflection 未注册**。从二进制提取出的关键消息（不完整——`ServiceConfig`、`TunnelAuthRequest` 与 `Empty` 被服务引用但这里没有完整复现）：
 
 ```protobuf
 service NatfrpService {          // 路径 /NatfrpService/<Method>
@@ -196,7 +196,7 @@ message TunnelUpdate {
 | 列出隧道 | `GET /v4/tunnels` | |
 | 账户信息 | `GET /v4/user/info` | `traffic: [used, quota]` |
 | 节点列表 | `GET /v4/nodes` | 返回 map，键是节点 id |
-| 创建隧道 | `POST /v4/tunnels` | 必填 name/type/node/local_ip/local_port |
+| 创建隧道 | `POST /v4/tunnels` | 必填 name/node/local_ip/local_port（`type` 缺省为 `tcp`） |
 | 编辑隧道 | `POST /v4/tunnel/edit` | 整体覆盖语义 |
 | 删除隧道 | `POST /v4/tunnel/delete` | body `{"ids":"<id>"}`，**字符串不是数组** |
 
@@ -205,17 +205,18 @@ message TunnelUpdate {
 ## 开发
 
 ```bash
-npm test             # 跑全部单测（27 个，零网络请求）
+npm test             # 跑全部测试（58 个，零网络请求、不碰真实服务）
 npm run check        # 语法检查
 npm start            # 直接跑，stdio 模式
 ```
 
-测试分两层：
+测试分三层：
 
-- `test/unit.test.mjs` —— 纯逻辑：工具注册完整性、隧道名规则、云端 payload 形状、时间戳精度、schema 自洽性
-- `test/protocol.test.mjs` —— JSON-RPC 分发：initialize / tools/list / 错误码 / 写操作的 confirm 闸门
+- `test/unit.test.mjs`（18 个）—— 纯逻辑：工具注册完整性、隧道名规则、云端 payload 形状、时间戳精度、schema 自洽性（递归检查含数组元素）
+- `test/protocol.test.mjs`（16 个）—— JSON-RPC 分发：initialize / tools/list / 错误码 / 通知不回包 / 版本协商 / 写操作的 confirm 闸门
+- `test/write.test.mjs`（24 个）—— 写操作：用临时目录 + stub fetch + 假服务名（`__NoSuchServiceForTest__`）隔离，**不碰真实配置或服务**。覆盖 edit 的停改启回滚、delete 的回滚与名字二次校验、resolveTunnel 四分支、apiRequest 四种错误、备份不互相覆盖
 
-CI 在 GitHub Actions 上跑 Node 18/20/22 × Ubuntu/Windows 六种组合，另有一个 `guard` job 拒绝提交里出现硬编码 token 或真实账号/隧道 id。
+CI 在 GitHub Actions 上跑 Node 18/20/22 × Ubuntu/Windows 六种组合，另有一个 `guard` job 拒绝提交里出现硬编码 token 或真实账号/隧道 id（扫 `.md`，排除 test 目录和 workflow 自身）。
 
 改了 `server.mjs` 之后，运行中的 MCP 子进程还是旧代码。在 DSH 里用：
 
@@ -230,7 +231,7 @@ plugin_manager action=set_plugin target="include:mcp-sakurafrp" enabled=true
 
 - **Windows only**。`restart_service` 依赖 PowerShell 的 `Restart-Service`，配置默认路径也是 Windows 的。非 Windows 上调用服务控制类工具会明确报错而不是静默失败。
 - **`edit_tunnel` 会中断隧道**。因为它必须先停再启。改一条隧道时，同一服务下的其他隧道也会随之短暂中断（服务是整体重启的）。
-- **备份不自动清理**。每次写操作在 `mcp-backups/` 留一个文件，需要手动清理。
+- **备份不自动清理**。每次改动 `auto_start_tunnels` 的写操作都会在 `mcp-backups/` 留一个 `config.json` 快照，需要手动清理。
 
 ## 许可
 

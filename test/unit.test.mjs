@@ -67,11 +67,21 @@ test('写操作工具都声明了 confirm 参数', () => {
 });
 
 test('只读工具不声明 confirm 参数', () => {
-  for (const name of ['list_tunnels', 'user_info', 'nodes', 'local_status']) {
-    const t = TOOL_MAP.get(name);
-    assert.ok(t.inputSchema.properties);
+  // 从 TOOL_MAP 反查，不硬编码清单 —— 之前漏了 logs
+  const readOnly = TOOLS.filter((t) => !('confirm' in (t.inputSchema.properties || {})));
+  assert.ok(readOnly.length > 0, '应当存在只读工具');
+  for (const t of readOnly) {
     assert.ok(
-      !('confirm' in t.inputSchema.properties),
+      !('confirm' in (t.inputSchema.properties || {})),
+      `${t.name} 是只读工具，不应有 confirm`,
+    );
+  }
+  // 几个明确必须只读的
+  for (const name of ['list_tunnels', 'user_info', 'nodes', 'local_status', 'logs']) {
+    const t = TOOL_MAP.get(name);
+    assert.ok(t, `${name} 未注册`);
+    assert.ok(
+      !('confirm' in (t.inputSchema.properties || {})),
       `${name} 是只读工具，不应有 confirm`,
     );
   }
@@ -80,6 +90,23 @@ test('只读工具不声明 confirm 参数', () => {
 test('工具名唯一', () => {
   const names = TOOLS.map((t) => t.name);
   assert.equal(new Set(names).size, names.length, '存在重复的工具名');
+});
+
+test('写工具清单与「声明了 confirm 的工具」一致', () => {
+  // 防止新增写工具时忘了同步测试里的硬编码清单
+  const withConfirm = TOOLS
+    .filter((t) => 'confirm' in (t.inputSchema.properties || {}))
+    .map((t) => t.name)
+    .sort();
+  assert.deepEqual(withConfirm, [
+    'create_tunnel',
+    'delete_tunnel',
+    'edit_tunnel',
+    'restart_service',
+    'set_auto_start',
+    'start_tunnel',
+    'stop_tunnel',
+  ]);
 });
 
 /* ────────────────────────── 隧道名规则 ────────────────────────── */
@@ -189,13 +216,16 @@ test('ts() 产出带毫秒、可在同一秒内区分的文件名', () => {
   assert.match(a, /^\d{8}-\d{6}-\d{3}$/, `时间戳格式不对: ${a}`);
 });
 
-test('ts() 连续调用不会因为同秒而完全相同（毫秒级）', async () => {
+test('ts() 连续调用不会退化成秒级精度', async () => {
+  // 注意这条测的是什么：它防的是 ts() 掉回秒级精度（那样 5 次跨 8ms 全同）。
+  // 它**不**证明"同毫秒内可区分" —— 紧循环下 10 次只有 1-2 个唯一值，
+  // 同毫秒碰撞由 backupConfig 的 _backupSeq 兜底，那条另有测试。
   const seen = new Set();
   for (let i = 0; i < 5; i++) {
     seen.add(ts());
     await new Promise((r) => setTimeout(r, 2));
   }
-  assert.ok(seen.size >= 4, `5 次调用只产生了 ${seen.size} 个不同时间戳，毫秒精度可能失效`);
+  assert.equal(seen.size, 5, `5 次跨 8ms 的调用应产生 5 个不同时间戳，实际 ${seen.size} 个`);
 });
 
 /* ────────────────────────── schema 自洽性 ────────────────────────── */
@@ -212,12 +242,19 @@ test('每个工具声明的 required 字段都真实存在于 properties 里', (
   }
 });
 
-test('schema 里所有 property 都写了 description', () => {
+test('schema 里所有 property（含数组元素）都写了 description', () => {
+  // 递归检查，之前只看第一层，导致 set_auto_start.tunnelIds.items 的缺失漏了过去
   const offenders = [];
-  for (const t of TOOLS) {
-    for (const [k, v] of Object.entries(t.inputSchema.properties || {})) {
-      if (!v.description) offenders.push(`${t.name}.${k}`);
+  const walk = (schema, path) => {
+    if (!schema || typeof schema !== 'object') return;
+    if (schema.type === 'object' || schema.properties) {
+      for (const [k, v] of Object.entries(schema.properties || {})) {
+        if (!v.description) offenders.push(`${path}.${k}`);
+        walk(v, `${path}.${k}`);
+      }
     }
-  }
+    if (schema.items) walk(schema.items, `${path}[]`);
+  };
+  for (const t of TOOLS) walk(t.inputSchema, t.name);
   assert.deepEqual(offenders, [], `这些字段缺少 description: ${offenders.join(', ')}`);
 });

@@ -306,12 +306,41 @@ async function restartService() {
       statusBefore: before.status,
     };
   }
-  // 等隧道重新连上（最多 20 秒）
+  // 等隧道重新连上。没有 token 或没有自启隧道时直接返回，不白等。
   const token = (() => { try { return getToken(); } catch { return null; } })();
+  const autoIds = (() => {
+    try {
+      const a = readConfig().auto_start_tunnels;
+      return Array.isArray(a) ? a : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  if (!token) {
+    return {
+      ok: true,
+      statusBefore: before.status,
+      statusAfter: r.out.trim(),
+      settled: null,
+      waited: false,
+      reason: 'no-token',
+    };
+  }
+  if (autoIds.length === 0) {
+    return {
+      ok: true,
+      statusBefore: before.status,
+      statusAfter: r.out.trim(),
+      settled: null,
+      waited: false,
+      reason: 'no-auto-start-tunnels',
+    };
+  }
+
   let settled = null;
   for (let i = 0; i < 10; i++) {
     await sleep(2000);
-    if (!token) break;
     try {
       const tunnels = await apiGet('/tunnels');
       const auto = new Set(readConfig().auto_start_tunnels || []);
@@ -324,7 +353,7 @@ async function restartService() {
       /* 网络抖动，继续等 */
     }
   }
-  return { ok: true, statusBefore: before.status, statusAfter: r.out.trim().trim(), settled };
+  return { ok: true, statusBefore: before.status, statusAfter: r.out.trim(), settled };
 }
 
 /* ────────────────────────── 隧道解析 ────────────────────────── */
@@ -681,10 +710,41 @@ async function detachTunnel(id) {
 }
 
 /** 挂隧道：加回 auto_start_tunnels + 重启服务 */
-async function attachTunnel(id, previousAuto) {
+/**
+ * 把隧道挂进 auto_start_tunnels（并集，不影响其他条目）。
+ * 语义：确保这条隧道的 id 在里面。
+ *
+ * 注意历史 bug：这里曾经是 `previousAuto ? A : B`，而 `[]` 是 truthy ——
+ * 当调用方传进一个空数组（隧道原本不在 auto_start 里）时走 A 分支，
+ * 结果 target 里根本没有 id，隧道被「重新启动」成了不启动，
+ * 而返回 changed:true。拆成两个函数就是为了让这两种语义不再共用一条分支。
+ */
+async function attachTunnel(id) {
   const cfg = readConfig();
   const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
-  const target = previousAuto ? [...new Set([...before, ...previousAuto])] : [...new Set([...before, id])];
+  const target = [...new Set([...before, id])];
+  if (target.length === before.length && target.every((x, i) => x === before[i])) {
+    // 已经是目标状态：不写盘、不重启服务（避免无意义的全局中断）
+    return { changed: false, previous: before, current: before };
+  }
+  const backup = backupConfig();
+  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: target }, null, 1), 'utf8');
+  const restart = await restartService();
+  return { changed: true, previous: before, current: target, configBackup: backup, service: restart };
+}
+
+/**
+ * 把 auto_start_tunnels 恢复成给定快照（回滚用）。
+ * 语义：原样恢复，原本不在的就不加。
+ * 与 attachTunnel 分开，是因为「确保某条在里面」和「恢复成原状」是两件事。
+ */
+async function restoreAutoStart(previousAuto) {
+  const cfg = readConfig();
+  const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
+  const target = Array.isArray(previousAuto) ? [...previousAuto] : [];
+  if (target.length === before.length && target.every((x, i) => x === before[i])) {
+    return { changed: false, previous: before, current: before };
+  }
   const backup = backupConfig();
   writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: target }, null, 1), 'utf8');
   const restart = await restartService();
@@ -692,12 +752,24 @@ async function attachTunnel(id, previousAuto) {
 }
 
 /** 等云端把某条隧道标成 online，最多 attempts*interval ms */
-async function waitForOnline(id, { attempts = 10, intervalMs = 2000 } = {}) {
+/**
+ * 等云端把某条隧道标成 online。
+ * attempts/intervalMs 可用环境变量覆盖，测试里调成 3×50ms 就不用等 20 秒。
+ * 顺带把 id 比较统一成 String：云端返回的 id 类型若从 number 漂到 string，
+ * 严格 === 会等满全部轮次才报 online:false。
+ */
+async function waitForOnline(
+  id,
+  {
+    attempts = Number(process.env.SAKURA_WAIT_ATTEMPTS ?? 10),
+    intervalMs = Number(process.env.SAKURA_WAIT_INTERVAL ?? 2000),
+  } = {},
+) {
   for (let i = 0; i < attempts; i++) {
     await sleep(intervalMs);
     try {
       const all = await apiGet('/tunnels');
-      const t = all.find((x) => x.id === id);
+      const t = all.find((x) => String(x.id) === String(id));
       if (t?.online) return { online: true, waitedMs: (i + 1) * intervalMs, tunnel: slim(t) };
     } catch {
       /* 网络抖动继续等 */
@@ -744,7 +816,7 @@ async function toolCreateTunnel(args = {}) {
   let started = null;
   if (args.start !== false && rest.id) {
     try {
-      started = await attachTunnel(rest.id, null);
+      started = await attachTunnel(rest.id);
     } catch (e) {
       started = { changed: false, error: e.message };
     }
@@ -803,14 +875,14 @@ async function toolEditTunnel(args = {}) {
     steps.push({ step: 'edit', ok: true, response: editResult });
   } catch (e) {
     steps.push({ step: 'edit', ok: false, error: e.message });
-    // 改失败：把隧道恢复成原状
-    const rollback = await attachTunnel(tunnel.id, detach.previous);
+    // 改失败：把 auto_start_tunnels 恢复成 detach 之前的快照
+    const rollback = await restoreAutoStart(detach.previous);
     steps.push({ step: 'rollback', ...rollback });
     throw new Error(`修改配置失败，已回滚 auto_start: ${e.message}`);
   }
 
-  // ── 步骤 3：重新启动
-  const attach = await attachTunnel(tunnel.id, detach.previous);
+  // ── 步骤 3：重新启动（确保这条隧道在 auto_start 里）
+  const attach = await attachTunnel(tunnel.id);
   steps.push({ step: 'start', ...attach });
 
   // ── 步骤 4：验证真的起来了
@@ -870,12 +942,15 @@ async function toolDeleteTunnel(args = {}) {
     steps.push({ step: 'delete', ok: true, response: del });
   } catch (e) {
     steps.push({ step: 'delete', ok: false, error: e.message });
-    const rollback = await attachTunnel(tunnel.id, detach.previous);
+    const rollback = await restoreAutoStart(detach.previous);
     steps.push({ step: 'rollback', ...rollback });
     throw new Error(`删除失败，已回滚 auto_start: ${e.message}`);
   }
 
-  const deletedOk = Array.isArray(del?.deleted) && del.deleted.includes(tunnel.id);
+  // 云端可能用 number 或 string 返回 id，统一按字符串比较，
+  // 否则删成功了也会被判成 deleted:false，用户会再删一次然后拿到「找不到隧道」。
+  const deletedOk = Array.isArray(del?.deleted)
+    && del.deleted.some((x) => String(x) === String(tunnel.id));
   return {
     deleted: deletedOk,
     tunnelId: tunnel.id,
@@ -1045,8 +1120,20 @@ const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
 /* ────────────────────────── MCP stdio 传输 ────────────────────────── */
 
+/**
+ * 输出 sink。默认写 process.stdout；
+ * 测试可以临时换掉它，避免劫持 stdout 跟测试 reporter 抢输出。
+ */
+let _sink = (line) => process.stdout.write(line);
+
+function setOutputSink(fn) {
+  const prev = _sink;
+  _sink = fn || ((line) => process.stdout.write(line));
+  return prev;
+}
+
 function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + '\n');
+  _sink(JSON.stringify(msg) + '\n');
 }
 
 function ok(id, result) {
@@ -1057,21 +1144,33 @@ function fail(id, code, message, data) {
   send({ jsonrpc: '2.0', id, error: { code, message, ...(data !== undefined ? { data } : {}) } });
 }
 
+const SUPPORTED_PROTOCOLS = ['2024-11-05'];
+const DEFAULT_PROTOCOL = '2024-11-05';
+
 async function handle(msg) {
   const { id, method, params } = msg;
 
+  // JSON-RPC 通知语义：没有 id（或 id 为 null）的消息不应产生响应。
+  // 按 id 索引响应的严格客户端遇到 id:null 会错配或挂起。
+  const isNotification = id === undefined || id === null;
+
   if (method === 'initialize') {
+    const requested = params?.protocolVersion;
+    // 只回自己真正实现的版本；客户端要求更高版本时回落，而不是假装支持
+    const negotiated = SUPPORTED_PROTOCOLS.includes(requested) ? requested : DEFAULT_PROTOCOL;
+    if (isNotification) return;
     ok(id, {
-      protocolVersion: params?.protocolVersion || '2024-11-05',
+      protocolVersion: negotiated,
       capabilities: { tools: { listChanged: false } },
       serverInfo: { name: 'sakurafrp', version: SERVER_VERSION },
       instructions:
-        'SakuraFrp 启动器控制面。只读工具直接调用；start_tunnel / stop_tunnel / restart_service / set_auto_start 会重启 Windows 服务（所有隧道短暂中断），需要 confirm: true。',
+        'SakuraFrp 启动器控制面。只读工具直接调用；create_tunnel / edit_tunnel / delete_tunnel / start_tunnel / stop_tunnel / restart_service / set_auto_start 会重启 Windows 服务（所有隧道短暂中断），需要 confirm: true。',
     });
     return;
   }
 
   if (method === 'notifications/initialized' || method === 'initialized') return;
+  if (isNotification) return; // 其余通知类消息一律不回包
   if (method === 'ping') { ok(id, {}); return; }
 
   if (method === 'tools/list') {
@@ -1101,7 +1200,7 @@ async function handle(msg) {
   if (method === 'resources/list') { ok(id, { resources: [] }); return; }
   if (method === 'prompts/list') { ok(id, { prompts: [] }); return; }
 
-  if (id !== undefined) fail(id, -32601, `不支持的方法: ${method}`);
+  if (!isNotification) fail(id, -32601, `不支持的方法: ${method}`);
 }
 
 /* ────────────────────────── MCP stdio 循环 ────────────────────────── */
@@ -1145,4 +1244,4 @@ if (isMain) startServer();
 
 /* ────────────────────────── 测试导出 ────────────────────────── */
 
-export { TOOLS, TOOL_MAP, handle, slim, TUNNEL_NAME_RE, toCloudPayload, ts, probeEndpoint };
+export { TOOLS, TOOL_MAP, handle, slim, TUNNEL_NAME_RE, toCloudPayload, ts, probeEndpoint, setOutputSink };

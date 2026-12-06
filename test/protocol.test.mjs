@@ -105,3 +105,50 @@ test('响应始终带 jsonrpc 2.0 与对应 id', async () => {
   assert.equal(res.jsonrpc, '2.0');
   assert.equal(res.id, 'string-id');
 });
+
+/* ────────────── JSON-RPC 通知语义 ────────────── */
+
+test('无 id 的 initialize 不应回包（JSON-RPC 通知）', async () => {
+  const res = await call({ jsonrpc: '2.0', method: 'initialize', params: {} });
+  assert.equal(res, null, '没有 id 的消息是通知，不应产生响应');
+});
+
+test('无 id 的未知方法不应回包', async () => {
+  const res = await call({ jsonrpc: '2.0', method: 'bogus/method' });
+  assert.equal(res, null);
+});
+
+test('id 为 null 时不应回包', async () => {
+  const res = await call({ jsonrpc: '2.0', id: null, method: 'bogus/method' });
+  assert.equal(res, null, 'id:null 不该回包，严格客户端会错配');
+});
+
+test('数字 id 0（falsy）必须正常回包', async () => {
+  const res = await call({ jsonrpc: '2.0', id: 0, method: 'ping' });
+  assert.ok(res, 'id:0 是合法 id，必须回包');
+  assert.equal(res.id, 0);
+  assert.deepEqual(res.result, {});
+});
+
+/* ────────────── 协议版本协商 ────────────── */
+
+test('不认识的 protocolVersion 应回落到自己支持的版本', async () => {
+  const res = await call({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '9999-99-99' },
+  });
+  assert.equal(res.result.protocolVersion, '2024-11-05',
+    '不认识的版本应回落，不应原样回显（假装支持）');
+});
+
+test('认识 2024-11-05 时原样返回', async () => {
+  const res = await call({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05' },
+  });
+  assert.equal(res.result.protocolVersion, '2024-11-05');
+});
