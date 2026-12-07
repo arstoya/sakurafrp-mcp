@@ -217,20 +217,23 @@ message TunnelUpdate {
 
 ## 测试与 CI
 
-58 个测试，0 失败，零网络请求：
+73 个测试，0 失败，零网络请求：
 
 - `test/unit.test.mjs`（18）——纯逻辑：工具注册完整性、隧道名规则、云端 payload 形状、时间戳精度、schema 自洽性（递归校验，含数组项）
 - `test/protocol.test.mjs`（16）——JSON-RPC 分发：initialize / tools/list / 错误码 / 通知不产生响应 / 版本协商 / 写工具的 confirm 闸门
 - `test/write.test.mjs`（24）——写路径：用临时目录配置 + stub `fetch` + 假服务名（`SAKURA_SERVICE=__NoSuchServiceForTest__`）隔离，**绝不碰真实配置和服务**。覆盖 edit 的停→改→启回滚、delete 回滚与 name 二次校验、`resolveTunnel` 全部四个分支、`apiRequest` 四条错误路径、备份冲突抵抗
+- `test/reliability.test.mjs`（15）——可靠性回归：服务重启失败必须变成错误而不是静默成功、失败后 config 回滚、`edit_tunnel` 中途失败仍保住 `steps` 与备份路径、`probeEndpoint` 不会因响应流错误崩进程、并发写串行化不互相覆盖、`create_tunnel` 的 `autoStarted` 看结果不看入参、`config.json` 原子写与缩进保留
 
-npm scripts：`start` = `node server.mjs`，`test` = `node --test` 显式列出三个文件，`check` = `node --check server.mjs`。显式列文件是因为 `node --test` 在 Node 18/20 上不展开 glob。
+npm scripts：`start` = `node server.mjs`，`test` = `node --test` 显式列出四个文件，`check` = `node --check server.mjs`。显式列文件是因为 `node --test` 在 Node 18/20 上不展开 glob。
+
+**测试安全阀**：`writeConfig()` 会检查当前是否处于测试环境；若检测到（`NODE_TEST_CONTEXT` 存在、`SAKURA_TEST_NO_RESTART=1`、或入口是 `.test.mjs`）而 `SAKURA_CONFIG` 又指向临时目录之外，直接抛错拒绝写入。这条是为一类事故加保险——测试或临时脚本忘了设 `SAKURA_CONFIG` 时，会直接改到真实的 `config.json`。
 
 CI 跑在 GitHub Actions 上，Node 18/20/22 × Ubuntu/Windows 共六种组合。另有一个独立的 `guard` job，拒绝包含硬编码 token 或真实账号/隧道 id 的提交（同样扫描 `.md`，排除测试目录和 workflow 本身）。
 
 ## 开发
 
 ```bash
-npm test             # 跑全部 58 个测试（零网络，不碰真实服务）
+npm test             # 跑全部 73 个测试（零网络，不碰真实服务）
 npm run check        # 语法检查
 npm start            # 直接以 stdio 模式运行
 ```

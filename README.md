@@ -217,20 +217,23 @@ message TunnelUpdate {
 
 ## Tests and CI
 
-58 tests, 0 failures, zero network requests:
+73 tests, 0 failures, zero network requests:
 
 - `test/unit.test.mjs` (18) — pure logic: tool registration completeness, tunnel-name rules, cloud payload shape, timestamp precision, schema self-consistency (recursive, including array items)
 - `test/protocol.test.mjs` (16) — JSON-RPC dispatch: initialize / tools/list / error codes / notifications produce no response / version negotiation / the confirm gate on write tools
 - `test/write.test.mjs` (24) — write paths: isolated with a temp-dir config + stubbed `fetch` + a fake service name (`SAKURA_SERVICE=__NoSuchServiceForTest__`), so **the real config and service are never touched**. Covers the edit stop→edit→start rollback, delete rollback and name cross-check, all four `resolveTunnel` branches, four `apiRequest` error paths, and backup collision resistance
+- `test/reliability.test.mjs` (15) — reliability regressions: a failed service restart must surface as an error rather than a silent success, config rollback after failure, `edit_tunnel` keeping `steps` and backup path when it fails mid-way, `probeEndpoint` surviving response-stream errors instead of crashing the process, concurrent writes serialised so they cannot overwrite each other, `create_tunnel`'s `autoStarted` reflecting the outcome rather than the input, and atomic `config.json` writes that preserve indentation
 
-npm scripts: `start` = `node server.mjs`, `test` = `node --test` with the three files listed explicitly, `check` = `node --check server.mjs`. The files are listed explicitly because `node --test` does not expand globs on Node 18/20.
+npm scripts: `start` = `node server.mjs`, `test` = `node --test` with the four files listed explicitly, `check` = `node --check server.mjs`. The files are listed explicitly because `node --test` does not expand globs on Node 18/20.
+
+**Test safety valve**: `writeConfig()` detects whether it is running under the test harness (`NODE_TEST_CONTEXT`, `SAKURA_TEST_NO_RESTART=1`, or a `.test.mjs` entrypoint). If so and `SAKURA_CONFIG` points outside a temp directory, it throws instead of writing. This guards a class of accident: a test or throwaway script that forgets to set `SAKURA_CONFIG` would otherwise edit the real `config.json`.
 
 CI runs on GitHub Actions across Node 18/20/22 × Ubuntu/Windows — six combinations. A separate `guard` job rejects commits containing hardcoded tokens or real account/tunnel ids (scans `.md` too, excluding the test dir and the workflow itself).
 
 ## Development
 
 ```bash
-npm test             # run all 58 tests (zero network, never touches the real service)
+npm test             # run all 73 tests (zero network, never touches the real service)
 npm run check        # syntax check
 npm start            # run directly in stdio mode
 ```

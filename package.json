@@ -1,6 +1,6 @@
 {
   "name": "sakurafrp-mcp",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "MCP server for SakuraFrp: manage tunnels (create / edit / delete / start / stop), inspect nodes and traffic, and control the local launcher service",
   "type": "module",
   "main": "server.mjs",
@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/unit.test.mjs test/protocol.test.mjs test/write.test.mjs",
+    "test": "node --test test/unit.test.mjs test/protocol.test.mjs test/write.test.mjs test/reliability.test.mjs",
     "check": "node --check server.mjs"
   },
   "keywords": [

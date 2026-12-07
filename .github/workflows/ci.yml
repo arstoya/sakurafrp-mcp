@@ -31,7 +31,7 @@ jobs:
       - name: Run unit tests
         # 显式列文件：Node 18/20 不展开 glob。
         # write.test.mjs 用临时目录 + stub fetch + 假服务名，不碰真实配置或服务。
-        run: node --test test/unit.test.mjs test/protocol.test.mjs test/write.test.mjs
+        run: node --test test/unit.test.mjs test/protocol.test.mjs test/write.test.mjs test/reliability.test.mjs
 
       - name: Smoke test — initialize, tools/list, and an error path
         shell: bash

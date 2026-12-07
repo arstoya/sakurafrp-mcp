@@ -28,6 +28,9 @@ process.env.SAKURA_LOG_DIR = LOGDIR;
 process.env.SAKURA_SERVICE = '__NoSuchServiceForTest__';
 process.env.SAKURA_WAIT_ATTEMPTS = '1';
 process.env.SAKURA_WAIT_INTERVAL = '20';
+// 默认让 restartService 直接返回成功：这些测试关心的是「config 写成什么」，
+// 不是真的去重启服务。「重启失败要报错」另有一组测试，会临时关掉这个钩子。
+process.env.SAKURA_TEST_NO_RESTART = '1';
 
 // 用顶层 await 拿模块：env 必须在上面的赋值之后才生效，
 // 而 CONFIG_PATH 是模块顶层常量，import 时就固定。

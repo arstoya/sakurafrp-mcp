@@ -13,7 +13,7 @@
  *   - 因此启停隧道 = 改 config.json 的 auto_start_tunnels + 重启 Windows 服务（已验证生效）
  */
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, copyFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, copyFileSync, renameSync } from 'node:fs';
 import { join, dirname, basename } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -22,12 +22,34 @@ import { pathToFileURL } from 'node:url';
 
 const pexec = promisify(execFile);
 
-const CONFIG_PATH = process.env.SAKURA_CONFIG || 'C:\\ProgramData\\SakuraFrpService\\config.json';
-const LOG_DIR = process.env.SAKURA_LOG_DIR || 'C:\\ProgramData\\SakuraFrpService\\Logs';
+const CONFIG_PATH = process.env.SAKURA_CONFIG || 'C:\\ProgramData\\SakuraFrpService\\config.json';const LOG_DIR = process.env.SAKURA_LOG_DIR || 'C:\\ProgramData\\SakuraFrpService\\Logs';
 const SERVICE_NAME = process.env.SAKURA_SERVICE || 'SakuraFrpService';
 const API_BASE = process.env.SAKURA_API_BASE || 'https://api.natfrp.com/v4';
 const HTTP_TIMEOUT_MS = Number(process.env.SAKURA_HTTP_TIMEOUT || 15000);
-const SERVER_VERSION = '1.0.3';
+
+/**
+ * 写操作保险：config.json 是服务的真实输入，测试/临时脚本一旦误写就是真实事故。
+ * 这个函数只检查「是不是在跑测试」，不做路径判断 —— 路径本身是对的，
+ * 错的是调用者在测试里忘了设 SAKURA_CONFIG。
+ */
+function assertNotAccidentalTestWrite() {
+  const looksLikeTest =
+    process.env.NODE_TEST_CONTEXT !== undefined ||
+    process.env.SAKURA_TEST_NO_RESTART === '1' ||
+    (process.argv[1] || '').includes('.test.mjs');
+  if (!looksLikeTest) return;
+  const isTemp = CONFIG_PATH.includes('sf-test-')
+    || CONFIG_PATH.includes('sf-rel-')
+    || CONFIG_PATH.includes('Temp')
+    || CONFIG_PATH.includes('tmp');
+  if (!isTemp) {
+    throw new Error(
+      `拒绝在测试环境下写入非临时路径的 config: ${CONFIG_PATH}。` +
+        `测试必须通过 SAKURA_CONFIG 指向临时目录。`,
+    );
+  }
+}
+const SERVER_VERSION = '1.0.4';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -70,6 +92,28 @@ function backupConfig() {
   }
   copyFileSync(CONFIG_PATH, target);
   return target;
+}
+
+/**
+ * 原子写 config.json。
+ *
+ * config.json 是系统服务的输入：写一半崩掉就是半截 JSON，SakuraFrpService
+ * 下次启动解析失败，所有隧道全挂。所以先写同目录的 .tmp 再 rename ——
+ * Windows 上同卷同目录的 rename 是原子的。
+ *
+ * 缩进沿用原文件：若原来是 2 空格，改回 1 会让每次 diff 都变成全文变化。
+ */
+function writeConfig(obj) {
+  assertNotAccidentalTestWrite();
+  const tmp = `${CONFIG_PATH}.tmp`;
+  let indent = 1;
+  try {
+    const raw = readFileSync(CONFIG_PATH, 'utf8');
+    const m = raw.match(/^\{\s*\n(\s+)"/);
+    if (m) indent = m[1].length;
+  } catch { /* 读不到就用默认 */ }
+  writeFileSync(tmp, JSON.stringify(obj, null, indent), 'utf8');
+  renameSync(tmp, CONFIG_PATH);
 }
 
 /* ────────────────────────── 云端 API ────────────────────────── */
@@ -183,28 +227,53 @@ async function probeHttps(url, timeoutMs = 3000) {
   const { request } = await import('node:https');
   return await new Promise((resolve) => {
     let settled = false;
-    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
-    const req = request(url, {
-      method: 'GET',
-      timeout: timeoutMs,
-      rejectUnauthorized: false,
-      headers: { 'User-Agent': 'dsh-sakurafrp-mcp/1.0' },
-    }, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (c) => { if (body.length < 65536) body += c; });
-      res.on('end', () => {
-        const m = body.match(/<title>([^<]*)<\/title>/i);
-        done({
-          ok: true,
-          status: res.statusCode,
-          ms: Date.now() - started,
-          server: res.headers.server || null,
-          title: m ? m[1].trim() : null,
+    let hardKill = null;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      if (hardKill) clearTimeout(hardKill);
+      resolve(v);
+    };
+    let req;
+    try {
+      req = request(url, {
+        method: 'GET',
+        timeout: timeoutMs,
+        rejectUnauthorized: false,
+        // 关掉 keep-alive：串行探测多条隧道时，默认 agent 会把 socket 留 5 秒
+        agent: false,
+        headers: { 'User-Agent': 'dsh-sakurafrp-mcp/1.0' },
+      }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { if (body.length < 65536) body += c; });
+        res.on('end', () => {
+          const m = body.match(/<title>([^<]*)<\/title>/i);
+          done({
+            ok: true,
+            status: res.statusCode,
+            ms: Date.now() - started,
+            server: res.headers.server || null,
+            title: m ? m[1].trim() : null,
+          });
         });
+        // 关键：IncomingMessage 的 'error' 没有监听器时是未捕获异常，
+        // 会直接杀掉整个 MCP 进程（frpc 端断开、自签 TLS 被截断都很常见）
+        res.on('error', (e) => done({ ok: false, error: e.message, ms: Date.now() - started }));
+        res.on('aborted', () => done({ ok: false, error: 'aborted', ms: Date.now() - started }));
       });
-    });
-    req.on('timeout', () => { req.destroy(new Error(`timeout after ${timeoutMs}ms`)); });
+    } catch (e) {
+      done({ ok: false, error: e.message, ms: Date.now() - started });
+      return;
+    }
+    // req 的 timeout 事件不一定在所有场景触发（连接建立了但响应头迟迟不来），
+    // 再加一条硬超时兜底，保证 Promise 一定会 settle
+    hardKill = setTimeout(() => {
+      try { req.destroy(new Error(`hard timeout after ${timeoutMs}ms`)); } catch { /* ignore */ }
+      done({ ok: false, error: `hard timeout after ${timeoutMs}ms`, ms: Date.now() - started });
+    }, timeoutMs + 1000);
+    if (typeof hardKill.unref === 'function') hardKill.unref();
+    req.on('timeout', () => { try { req.destroy(new Error(`timeout after ${timeoutMs}ms`)); } catch { /* ignore */ } });
     req.on('error', (e) => done({ ok: false, error: e.message, ms: Date.now() - started }));
     req.end();
   });
@@ -285,6 +354,20 @@ async function serviceStatus() {
 }
 
 async function restartService() {
+  // 测试钩子：SAKURA_TEST_NO_RESTART=1 时直接返回成功。用来验证「config 怎么写、
+  // 回滚是否到位」这条路径，而不去真正调 Restart-Service。
+  // 注意不要用 SAKURA_SERVICE='' 来判定 —— 那个值会回退到默认服务名。
+  if (process.env.SAKURA_TEST_NO_RESTART === '1') {
+    return {
+      ok: true,
+      simulated: true,
+      statusBefore: 'Simulated',
+      statusAfter: 'Simulated',
+      settled: null,
+      waited: false,
+      reason: 'test-hook',
+    };
+  }
   const before = await serviceStatus();
 
   let exe;
@@ -552,14 +635,29 @@ async function toolStartTunnel(args = {}) {
   const backup = backupConfig();
   auto.push(tunnel.id);
   const next = { ...cfg, auto_start_tunnels: auto };
-  writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 1), 'utf8');
+  writeConfig(next);
 
-  const restart = await restartService();
+  let restart;
+  try {
+    restart = await restartServiceOrThrow({ context: 'start_tunnel' });
+  } catch (e) {
+    // 服务没重启成功 = 配置改了但没生效，把配置恢复回去再说
+    let rollback = null;
+    try {
+      rollback = await restoreAutoStart(cfg.auto_start_tunnels ?? []);
+    } catch (re) {
+      rollback = { error: re.message };
+    }
+    const err = new Error(`${e.message}。已回滚 config.json。`);
+    err.detail = { configBackup: backup, rollback, stage: 'restart' };
+    throw err;
+  }
   const after = await apiGet('/tunnels').catch(() => null);
   const now = after ? after.find((t) => t.id === tunnel.id) : null;
 
   return {
     changed: true,
+    applied: true,
     action: 'start',
     tunnelId: tunnel.id,
     tunnelName: tunnel.name,
@@ -601,15 +699,29 @@ async function toolStopTunnel(args = {}) {
 
   const backup = backupConfig();
   const nextAuto = auto.filter((id) => id !== tunnel.id);
-  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: nextAuto }, null, 1), 'utf8');
+  writeConfig({ ...cfg, auto_start_tunnels: nextAuto });
 
-  const restart = await restartService();
+  let restart;
+  try {
+    restart = await restartServiceOrThrow({ context: 'stop_tunnel' });
+  } catch (e) {
+    let rollback = null;
+    try {
+      rollback = await restoreAutoStart(cfg.auto_start_tunnels ?? []);
+    } catch (re) {
+      rollback = { error: re.message };
+    }
+    const err = new Error(`${e.message}。已回滚 config.json。`);
+    err.detail = { configBackup: backup, rollback, stage: 'restart' };
+    throw err;
+  }
   await sleep(3000);
   const after = await apiGet('/tunnels').catch(() => null);
   const now = after ? after.find((t) => t.id === tunnel.id) : null;
 
   return {
     changed: true,
+    applied: true,
     action: 'stop',
     tunnelId: tunnel.id,
     tunnelName: tunnel.name,
@@ -628,14 +740,15 @@ async function toolRestartService(args = {}) {
       reason: 'restart_service 是写操作（该服务下所有隧道短暂中断）。确认执行请传 confirm: true。',
     };
   }
-  const backup = backupConfig();
-  const restart = await restartService();
+  // 这个工具不改 config，所以不需要备份；之前无条件备份，导致每次重启都往
+  // mcp-backups/ 丢一个内容完全相同的文件。
+  const restart = await restartServiceOrThrow({ context: 'restart_service' });
   const after = await apiGet('/tunnels').catch(() => null);
   return {
     changed: true,
+    applied: true,
     action: 'restart_service',
     serviceName: SERVICE_NAME,
-    configBackup: backup,
     service: restart,
     tunnelsNow: after ? after.map((t) => ({ id: t.id, name: t.name, online: t.online })) : null,
   };
@@ -656,12 +769,26 @@ async function toolSetAutoStart(args = {}) {
 
   const cfg = readConfig();
   const backup = backupConfig();
-  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: wanted }, null, 1), 'utf8');
-  const restart = await restartService();
+  writeConfig({ ...cfg, auto_start_tunnels: wanted });
+  let restart;
+  try {
+    restart = await restartServiceOrThrow({ context: 'set_auto_start' });
+  } catch (e) {
+    let rollback = null;
+    try {
+      rollback = await restoreAutoStart(cfg.auto_start_tunnels ?? []);
+    } catch (re) {
+      rollback = { error: re.message };
+    }
+    const err = new Error(`${e.message}。已回滚 config.json。`);
+    err.detail = { configBackup: backup, rollback, stage: 'restart' };
+    throw err;
+  }
   await sleep(2000);
   const after = await apiGet('/tunnels').catch(() => null);
   return {
     changed: true,
+    applied: true,
     action: 'set_auto_start',
     previous: cfg.auto_start_tunnels || [],
     now: wanted,
@@ -696,7 +823,54 @@ function toCloudPayload(t) {
  * 停隧道：从 config.json 的 auto_start_tunnels 移除 + 重启服务。
  * 返回原 auto_start_tunnels，供调用方回滚。
  */
-async function detachTunnel(id) {
+/**
+ * 重启服务，失败即抛。
+ *
+ * restartService() 本身返回 {ok:false, error} 而不抛，这对「调用方想知道细节」
+ * 是合理的；但写操作不能把它当成成功——config 改了、服务没重启，等于配置与
+ * 运行态脱节，而下一次服务重启时才暴露。
+ *
+ * 回滚路径传 throwOnFailure:false，因为回滚本身已经在错误分支里了，
+ * 再抛会掩盖原始错误。
+ */
+/**
+ * 写操作串行队列。
+ *
+ * readline 的 'line' 事件是同步 emit，async 回调的 Promise 没人 await ——
+ * 多个 tools/call 会真正并行跑 handle。而每个写操作都是
+ * 「同步读全量 config → 改 → 同步写全量 config → await 数秒到 120 秒的重启」。
+ * 模型在一个 turn 里发多个 tool call 就会撞车：后写的覆盖先写的，
+ * 而且各自触发一次 Restart-Service，第二次大概率撞上「服务正在启动中」。
+ *
+ * _backupSeq 只解决备份文件名，与 config 内容竞态无关。
+ */
+let _writeLock = Promise.resolve();
+
+function withWriteLock(fn) {
+  const run = _writeLock.then(fn, fn);
+  // 队列本身不能因为某次失败而断掉
+  _writeLock = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function restartServiceOrThrow({ throwOnFailure = true, context = '' } = {}) {
+  const r = await restartService();
+  if (!r.ok && throwOnFailure) {
+    const e = new Error(
+      `服务重启失败${context ? `（${context}）` : ''}: ${r.error || '未知原因'}` +
+        (r.hint ? ` — ${r.hint}` : ''),
+    );
+    e.restartResult = r;
+    e.stage = 'restart';
+    throw e;
+  }
+  return r;
+}
+
+async function detachTunnel(id, opts = {}) {
   const cfg = readConfig();
   const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
   if (!before.includes(id)) {
@@ -704,8 +878,24 @@ async function detachTunnel(id) {
   }
   const backup = backupConfig();
   const next = before.filter((x) => x !== id);
-  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: next }, null, 1), 'utf8');
-  const restart = await restartService();
+  writeConfig({ ...cfg, auto_start_tunnels: next });
+  let restart;
+  try {
+    restart = await restartServiceOrThrow({
+      throwOnFailure: opts.throwOnFailure !== false,
+      context: `detach ${id}`,
+    });
+  } catch (e) {
+    // 服务没重启成功 = config 改了但没生效，必须写回去，否则「停了一半」
+    let rollback = null;
+    try {
+      rollback = await restoreAutoStart(before);
+    } catch (re) {
+      rollback = { error: re.message };
+    }
+    e.detail = { ...(e.detail || {}), configBackup: backup, rollback, stage: 'restart' };
+    throw e;
+  }
   return { changed: true, previous: before, current: next, configBackup: backup, service: restart };
 }
 
@@ -719,7 +909,7 @@ async function detachTunnel(id) {
  * 结果 target 里根本没有 id，隧道被「重新启动」成了不启动，
  * 而返回 changed:true。拆成两个函数就是为了让这两种语义不再共用一条分支。
  */
-async function attachTunnel(id) {
+async function attachTunnel(id, opts = {}) {
   const cfg = readConfig();
   const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
   const target = [...new Set([...before, id])];
@@ -728,8 +918,8 @@ async function attachTunnel(id) {
     return { changed: false, previous: before, current: before };
   }
   const backup = backupConfig();
-  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: target }, null, 1), 'utf8');
-  const restart = await restartService();
+  writeConfig({ ...cfg, auto_start_tunnels: target });
+  const restart = await restartServiceOrThrow({ throwOnFailure: opts.throwOnFailure !== false, context: `attach ${id}` });
   return { changed: true, previous: before, current: target, configBackup: backup, service: restart };
 }
 
@@ -738,7 +928,7 @@ async function attachTunnel(id) {
  * 语义：原样恢复，原本不在的就不加。
  * 与 attachTunnel 分开，是因为「确保某条在里面」和「恢复成原状」是两件事。
  */
-async function restoreAutoStart(previousAuto) {
+async function restoreAutoStart(previousAuto, opts = {}) {
   const cfg = readConfig();
   const before = Array.isArray(cfg.auto_start_tunnels) ? [...cfg.auto_start_tunnels] : [];
   const target = Array.isArray(previousAuto) ? [...previousAuto] : [];
@@ -746,8 +936,12 @@ async function restoreAutoStart(previousAuto) {
     return { changed: false, previous: before, current: before };
   }
   const backup = backupConfig();
-  writeFileSync(CONFIG_PATH, JSON.stringify({ ...cfg, auto_start_tunnels: target }, null, 1), 'utf8');
-  const restart = await restartService();
+  writeConfig({ ...cfg, auto_start_tunnels: target });
+  // 回滚路径默认不抛：它本身已在错误分支里，再抛会掩盖原始错误
+  const restart = await restartServiceOrThrow({
+    throwOnFailure: opts.throwOnFailure === true,
+    context: 'rollback',
+  });
   return { changed: true, previous: before, current: target, configBackup: backup, service: restart };
 }
 
@@ -814,13 +1008,19 @@ async function toolCreateTunnel(args = {}) {
 
   // 与既有行为保持一致：新建后默认启动，除非明确 start:false
   let started = null;
+  let startFailed = null;
   if (args.start !== false && rest.id) {
     try {
       started = await attachTunnel(rest.id);
     } catch (e) {
+      startFailed = e.message;
       started = { changed: false, error: e.message };
     }
   }
+
+  const autoStarted = Boolean(
+    args.start !== false && started && started.changed !== false && started.service?.ok !== false,
+  );
 
   return {
     created: true,
@@ -833,8 +1033,20 @@ async function toolCreateTunnel(args = {}) {
       remote: rest.remote,
       note: rest.note,
     },
-    autoStarted: args.start !== false,
+    autoStarted,
     start: started,
+    // 创建成功但没启动 = 云端有条占额度的僵尸隧道，必须显式告诉调用方
+    ...(args.start === false
+      ? {}
+      : startFailed
+        ? {
+            degraded: true,
+            warning: `隧道已创建（id=${rest.id}）但挂到 auto_start_tunnels 失败：${startFailed}。它目前占着隧道额度但不会自启，请用 list_tunnels 核对后手工处理。`,
+          }
+        : {}),
+    ...(rest.id === undefined
+      ? { degraded: true, warning: '云端返回体里没有 id，无法挂载到 auto_start_tunnels，请用 list_tunnels 核对。' }
+      : {}),
     ...(important_warning_for_ai ? { cloudWarning: String(important_warning_for_ai).slice(0, 600) } : {}),
   };
 }
@@ -865,8 +1077,16 @@ async function toolEditTunnel(args = {}) {
   const steps = [];
 
   // ── 步骤 1：先停（这是关键，在线改不会生效）
-  const detach = await detachTunnel(tunnel.id);
-  steps.push({ step: 'stop', ...detach });
+  let detach;
+  try {
+    detach = await detachTunnel(tunnel.id);
+    steps.push({ step: 'stop', ...detach });
+  } catch (e) {
+    steps.push({ step: 'stop', ok: false, error: e.message });
+    const err = new Error(`停隧道失败，未做任何云端修改: ${e.message}`);
+    err.detail = { steps, before, merged, tunnelId: tunnel.id, tunnelName: tunnel.name, stage: 'stop' };
+    throw err;
+  }
 
   // ── 步骤 2：改云端配置
   let editResult;
@@ -878,12 +1098,49 @@ async function toolEditTunnel(args = {}) {
     // 改失败：把 auto_start_tunnels 恢复成 detach 之前的快照
     const rollback = await restoreAutoStart(detach.previous);
     steps.push({ step: 'rollback', ...rollback });
-    throw new Error(`修改配置失败，已回滚 auto_start: ${e.message}`);
+    const err = new Error(`修改配置失败，已回滚 auto_start: ${e.message}`);
+    err.detail = { steps, before, merged, tunnelId: tunnel.id, tunnelName: tunnel.name };
+    throw err;
   }
 
   // ── 步骤 3：重新启动（确保这条隧道在 auto_start 里）
-  const attach = await attachTunnel(tunnel.id);
-  steps.push({ step: 'start', ...attach });
+  //
+  // 这一步之前是裸的 await，没有 try。它一旦抛错，状态是：云端已改、
+  // config 里没有这条隧道、服务已带着去掉它的 config 重启过一次 —— 隧道停机，
+  // 无自动恢复，而且因为异常在 return 之前，steps（含备份路径）全都丢了，
+  // 调用方不知道该回滚到哪个文件。
+  let attach;
+  try {
+    attach = await attachTunnel(tunnel.id);
+    steps.push({ step: 'start', ...attach });
+  } catch (e) {
+    steps.push({ step: 'start', ok: false, error: e.message });
+    // 再试一次：这次只加 id，不清空，尽力把隧道拉回来
+    let retry = null;
+    try {
+      retry = await attachTunnel(tunnel.id, { throwOnFailure: false });
+      steps.push({ step: 'start-retry', ...retry });
+    } catch (re) {
+      retry = { error: re.message };
+      steps.push({ step: 'start-retry', ok: false, error: re.message });
+    }
+    const err = new Error(
+      `隧道配置已在云端改好，但重新启动失败: ${e.message}。` +
+        `云端改动已生效，需要手工确认服务状态。`,
+    );
+    err.detail = {
+      steps,
+      before,
+      merged,
+      after: null,
+      tunnelId: tunnel.id,
+      tunnelName: tunnel.name,
+      configBackup: detach.configBackup,
+      degraded: true,
+      retry,
+    };
+    throw err;
+  }
 
   // ── 步骤 4：验证真的起来了
   const verify = await waitForOnline(tunnel.id);
@@ -932,8 +1189,16 @@ async function toolDeleteTunnel(args = {}) {
 
   const steps = [];
   // 先停再删，避免删完 frpc 还挂着已经不存在的东西
-  const detach = await detachTunnel(tunnel.id);
-  steps.push({ step: 'stop', ...detach });
+  let detach;
+  try {
+    detach = await detachTunnel(tunnel.id);
+    steps.push({ step: 'stop', ...detach });
+  } catch (e) {
+    steps.push({ step: 'stop', ok: false, error: e.message });
+    const err = new Error(`停隧道失败，未执行删除: ${e.message}`);
+    err.detail = { steps, tunnelId: tunnel.id, tunnelName: tunnel.name, stage: 'stop' };
+    throw err;
+  }
 
   let del;
   try {
@@ -1186,11 +1451,24 @@ async function handle(msg) {
     const tool = TOOL_MAP.get(name);
     if (!tool) { fail(id, -32602, `未知工具: ${name}`); return; }
     try {
-      const result = await tool.handler(args);
-      ok(id, { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
-    } catch (e) {
+      // 写操作串行化，读操作直接跑
+      const isWrite = tool.inputSchema?.properties && 'confirm' in tool.inputSchema.properties;
+      const result = isWrite ? await withWriteLock(() => tool.handler(args)) : await tool.handler(args);
+      // 被 confirm 闸门拒掉的不该显示为「调用成功」——客户端要能一眼看出什么都没做
+      const refused = result && typeof result === 'object' && result.refused === true;
       ok(id, {
-        content: [{ type: 'text', text: JSON.stringify({ error: e.message }, null, 2) }],
+        content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+        ...(refused ? { isError: true } : {}),
+      });
+    } catch (e) {
+      // 把 e.detail 一并传出去：写操作中途失败时，steps / configBackup /
+      // 已完成的云端变更都在里面，只回一个 message 会让调用方无法回滚。
+      const payload = { error: e.message };
+      if (e.detail !== undefined) payload.detail = e.detail;
+      if (e.stage !== undefined) payload.stage = e.stage;
+      if (e.restartResult !== undefined) payload.restartResult = e.restartResult;
+      ok(id, {
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
         isError: true,
       });
     }
