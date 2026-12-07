@@ -2,9 +2,9 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-An MCP server for SakuraFrp (樱花内网穿透 / Sakura Frp reverse proxy). Zero dependencies, single file, stdio transport.
+An MCP (Model Context Protocol) server for SakuraFrp (樱花内网穿透 / NatSakura reverse proxy service). Zero dependencies, single file, stdio transport.
 
-Lets an AI manage your SakuraFrp tunnels directly: check traffic, browse nodes, create/edit/delete tunnels, and control the local launcher service.
+It lets an AI assistant manage your SakuraFrp tunnels directly: check traffic and quota, browse nodes, create / edit / delete tunnels, and control the local launcher service.
 
 ## Why this exists
 
@@ -22,29 +22,35 @@ Several non-obvious gotchas, all handled in the implementation:
 
 ## Tools (12)
 
-### Read-only
+### Read-only (5, no parameters)
 
-| Tool | Description |
-|---|---|
-| `list_tunnels` | Tunnels: id/name/node/node-name/type/local/remote/online/auto-start |
-| `user_info` | Traffic usage and quota, speed limit, tunnel quota, realname level, group expiry |
-| `nodes` | All available nodes with host and description |
-| `local_status` | Liveness of the three processes (SakuraFrpService / SakuraLauncher / frpc), frpc TCP connections, `auto_start_tunnels`, local port probes (auto-detects http/https) |
-| `logs` | Tail of the launcher log (default 60 lines, max 2000), filterable by tunnel name. Reads the newest log file only. |
+| Tool | Parameters | Top-level response fields |
+|---|---|---|
+| `list_tunnels` | none | `count`, `quota{used,total}`, `tunnels[]`, `note` |
+| `user_info` | none | `id`, `name`, `realnameLevel`, `speed`, `tunnelQuota`, `group{name,level,expiresAt}`, `traffic{usedBytes,totalBytes,usedGB,totalGB,usedPercent}` |
+| `nodes` | none | `count`, `nodes[]` |
+| `local_status` | none | `service{name,status,error}`, `processes{SakuraFrpService.exe[],SakuraLauncher.exe[],frpc.exe[]}`, `frpcConnections[]`, `nodeConnectionsEstablished`, `autoStartTunnels[]`, `webbuiPort`, `localChecks[]`, `tokenPresent`, `configPath` |
+| `logs` | `limit` (number, default 60, range 1–2000), `tunnel` (string filter) | `file`, `fileMtime`, `totalMatchingLines`, `returned`, `filter`, `lines[]` |
 
-### Write operations (all require `confirm: true`)
+Each item of `tunnels[]` carries: `id`, `name`, `node`, `type`, `local` (e.g. `127.0.0.1:28920`), `remote`, `online`, `status`, `statusReason`, `note`, `nodeName`, `autoStart`.
 
-| Tool | Description |
-|---|---|
-| `create_tunnel` | Create a tunnel. `name` must be 3-20 chars of letters/digits/underscore; empty `remote` auto-allocates |
-| `edit_tunnel` | Modify a tunnel. Strictly four steps: stop → edit → start → verify |
-| `delete_tunnel` | Delete a tunnel. Stops first, auto-rolls back on failure, optional `name` cross-check |
-| `start_tunnel` | Start a tunnel (adds to `auto_start_tunnels` + restarts service) |
-| `stop_tunnel` | Stop a tunnel. Blocks roughly 3 s extra to re-check cloud state after the service restart. |
-| `restart_service` | Restart `SakuraFrpService` |
-| `set_auto_start` | Replace `auto_start_tunnels` wholesale |
+On `user_info`: `group.expiresAt` is the **user-group expiry date** (what the launcher panel shows as your plan expiry), not a separate "VIP" field.
 
-Every write operation that touches `auto_start_tunnels` backs up `config.json` to `mcp-backups/` beside it before executing. Note that `create_tunnel` / `delete_tunnel` change cloud-side data — a local `config.json` backup cannot restore a deleted tunnel; only the `auto_start_tunnels` entry is recoverable.
+### Write operations (7, all require `confirm: true`)
+
+| Tool | Required | Optional | Behavior |
+|---|---|---|---|
+| `create_tunnel` | `name`, `node`, `local_ip`, `local_port` | `type` (default `tcp`), `remote` (empty = auto-allocated), `note`, `extra`, `start` (default true), `confirm` | Creates the tunnel; starts it immediately by default |
+| `edit_tunnel` | `tunnel` (id or name) | `name`, `type`, `node`, `local_ip`, `local_port`, `remote`, `note`, `extra`, `confirm` | Strictly four steps: stop → edit → start → verify |
+| `delete_tunnel` | `tunnel` (id or name) | `name` (cross-check), `confirm` | Stops first, then deletes; auto-rolls back on failure |
+| `start_tunnel` | `tunnel` (id or name) | `confirm` | Adds to `auto_start_tunnels` + restarts the service |
+| `stop_tunnel` | `tunnel` (id or name) | `confirm` | Removes from `auto_start_tunnels` + restarts the service; waits about 3 extra seconds and re-checks |
+| `restart_service` | — | `confirm` | Restarts the Windows service |
+| `set_auto_start` | `tunnelIds` (number array) | `confirm` | Replaces `auto_start_tunnels` wholesale |
+
+The `name` rule: 3–20 characters, letters / digits / underscore only.
+
+**Backup boundary**: only write operations that change `auto_start_tunnels` back up `config.json` to `mcp-backups/` beside it before executing. `create_tunnel` / `delete_tunnel` change cloud-side data — a local `config.json` backup cannot restore a deleted tunnel; only the `auto_start_tunnels` entry is recoverable.
 
 ## Installation
 
@@ -118,13 +124,17 @@ Note: `config` is replaced wholesale, not deep-merged — include every key you 
 | `SAKURA_CONFIG` | `C:\ProgramData\SakuraFrpService\config.json` | Launcher config; token is read from here |
 | `SAKURA_LOG_DIR` | `C:\ProgramData\SakuraFrpService\Logs` | Log directory |
 | `SAKURA_SERVICE` | `SakuraFrpService` | Windows service name |
-| `SAKURA_PWSH` | auto-detected | PowerShell executable. Default order: `C:\Program Files\PowerShell\7\pwsh.exe` → `7-preview` → `pwsh` on PATH → `powershell.exe` |
+| `SAKURA_PWSH` | auto-detected | PowerShell executable. Detection order: `C:\Program Files\PowerShell\7\pwsh.exe` → `7-preview` → `pwsh` on PATH → `powershell.exe` |
 | `SAKURA_API_BASE` | `https://api.natfrp.com/v4` | Cloud API base |
-| `SAKURA_HTTP_TIMEOUT` | `15000` | Per-request timeout in ms |
+| `SAKURA_HTTP_TIMEOUT` | `15000` | Per-request HTTP timeout in ms |
+| `SAKURA_WAIT_ATTEMPTS` | `10` | Number of cloud-state polls after edit / start |
+| `SAKURA_WAIT_INTERVAL` | `2000` | Interval between polls in ms. Defaults add up to about 20 s of waiting. |
 
 **The token is read from `config.json` only — no second copy is stored anywhere.**
 
-## Why config changes require stopping the tunnel first
+## Three technical points you must understand
+
+### 1. Changing tunnel config requires stop → edit → start
 
 This is the most important piece of knowledge in this project. Measured results:
 
@@ -146,13 +156,30 @@ frpc reads its config at process start. The cloud `edit` only updates a database
 
 That's why `edit_tunnel` refuses the "edit without restart" shortcut — it would hand the AI a false success signal.
 
-## A sharp port trap
+### 2. `online: true` lies
+
+It only means the frpc process is alive. It does not mean frpc picked up the new config. Verification must look at the actual public response (HTTP 200 vs 000), not cloud fields.
+
+### 3. The port trap
 
 A tunnel's `local_port` may point at **plain HTTP** or at **self-signed HTTPS**. SakuraFrp's mainland China nodes intercept plain HTTP (returning `501 Not Implemented` with `Server: SakuraFrp`).
 
-If your service speaks HTTPS (Jellyfin's 8920, for instance), the tunnel must target that HTTPS port, not 8096. `local_status` tries http then https automatically and reports which one hit in the `scheme` field.
+If your service speaks HTTPS (Jellyfin's 8920, for instance), the tunnel must target that HTTPS port, not 8096. `local_status` probes the port automatically — it tries http first, then https — and the `scheme` field in the response tells you which one hit.
 
-## Protocol details (for further development)
+## Cloud API cheat sheet
+
+| Operation | Endpoint | Notes |
+|---|---|---|
+| List tunnels | `GET /v4/tunnels` | |
+| Account info | `GET /v4/user/info` | `traffic: [used, quota]` |
+| Node list | `GET /v4/nodes` | Returns a map keyed by node id |
+| Create tunnel | `POST /v4/tunnels` | Requires name/node/local_ip/local_port (`type` defaults to `tcp`) |
+| Edit tunnel | `POST /v4/tunnel/edit` | Whole-object overwrite semantics |
+| Delete tunnel | `POST /v4/tunnel/delete` | Body `{"ids":"<id>"}` — **a string, not an array** |
+
+Singular paths (`/v4/tunnel/*`) operate on one tunnel; plural (`/v4/tunnels`) operates on the collection. Mixing them up yields 404s all the way down.
+
+## Protocol details (key messages, partial)
 
 The local named pipe `\\.\pipe\SakuraFrpService3` speaks gRPC over HTTP/2, but **server reflection is not registered**. Key messages recovered from the binary (partial — `ServiceConfig`, `TunnelAuthRequest` and `Empty` are referenced by the service but not reproduced here):
 
@@ -162,7 +189,6 @@ service NatfrpService {          // path /NatfrpService/<Method>
   rpc UpdateConfig(ServiceConfig) returns (Empty);
   rpc AuthTunnel(TunnelAuthRequest) returns (Empty);
   rpc ReloadTunnels(Empty) returns (Empty);
-  // ...
 }
 
 message Tunnel {
@@ -189,34 +215,25 @@ message TunnelUpdate {
 
 **Warning**: `UpdateTunnel(action=Update)` only mutates local design state, does not push to the cloud, and **wipes `auto_start_tunnels` from `config.json`**, dropping every tunnel. This project does not expose it.
 
-## Cloud API cheat sheet
+## Tests and CI
 
-| Operation | Endpoint | Notes |
-|---|---|---|
-| List tunnels | `GET /v4/tunnels` | |
-| Account info | `GET /v4/user/info` | `traffic: [used, quota]` |
-| Node list | `GET /v4/nodes` | Returns a map keyed by node id |
-| Create tunnel | `POST /v4/tunnels` | Requires name/node/local_ip/local_port (`type` defaults to `tcp`) |
-| Edit tunnel | `POST /v4/tunnel/edit` | Whole-object overwrite semantics |
-| Delete tunnel | `POST /v4/tunnel/delete` | Body `{"ids":"<id>"}` — **a string, not an array** |
+58 tests, 0 failures, zero network requests:
 
-Singular paths (`/v4/tunnel/*`) operate on one tunnel; plural (`/v4/tunnels`) operates on the collection. Mixing them up yields 404s all the way down.
+- `test/unit.test.mjs` (18) — pure logic: tool registration completeness, tunnel-name rules, cloud payload shape, timestamp precision, schema self-consistency (recursive, including array items)
+- `test/protocol.test.mjs` (16) — JSON-RPC dispatch: initialize / tools/list / error codes / notifications produce no response / version negotiation / the confirm gate on write tools
+- `test/write.test.mjs` (24) — write paths: isolated with a temp-dir config + stubbed `fetch` + a fake service name (`SAKURA_SERVICE=__NoSuchServiceForTest__`), so **the real config and service are never touched**. Covers the edit stop→edit→start rollback, delete rollback and name cross-check, all four `resolveTunnel` branches, four `apiRequest` error paths, and backup collision resistance
+
+npm scripts: `start` = `node server.mjs`, `test` = `node --test` with the three files listed explicitly, `check` = `node --check server.mjs`. The files are listed explicitly because `node --test` does not expand globs on Node 18/20.
+
+CI runs on GitHub Actions across Node 18/20/22 × Ubuntu/Windows — six combinations. A separate `guard` job rejects commits containing hardcoded tokens or real account/tunnel ids (scans `.md` too, excluding the test dir and the workflow itself).
 
 ## Development
 
 ```bash
-npm test             # run all tests (58, zero network calls, never touches the real service)
+npm test             # run all 58 tests (zero network, never touches the real service)
 npm run check        # syntax check
 npm start            # run directly in stdio mode
 ```
-
-Tests come in three layers:
-
-- `test/unit.test.mjs` (18) — pure logic: tool registration completeness, tunnel-name rules, cloud payload shape, timestamp precision, schema self-consistency (recursive, including array items)
-- `test/protocol.test.mjs` (16) — JSON-RPC dispatch: initialize / tools/list / error codes / notifications produce no response / version negotiation / the confirm gate on write tools
-- `test/write.test.mjs` (24) — write paths: isolated with a temp dir + stubbed fetch + a fake service name (`__NoSuchServiceForTest__`), so **the real config and service are never touched**. Covers the edit stop→edit→start rollback, delete rollback and name cross-check, all four `resolveTunnel` branches, four `apiRequest` error paths, and backup collision resistance
-
-CI runs on GitHub Actions across Node 18/20/22 × Ubuntu/Windows — six combinations. A separate `guard` job rejects commits containing hardcoded tokens or real account/tunnel ids (scans `.md` too, excluding the test dir and the workflow itself).
 
 After editing `server.mjs`, the running MCP child process still holds the old code. In DSH:
 
@@ -230,8 +247,8 @@ No need to restart the whole host.
 ## Known limitations
 
 - **Windows only.** `restart_service` relies on PowerShell's `Restart-Service`, and the default config paths are Windows ones. Service-control tools fail loudly rather than silently on other platforms.
-- **`edit_tunnel` interrupts the tunnel.** It must stop before editing. Other tunnels under the same service are briefly interrupted too, because the service restarts as a whole.
-- **Backups are never pruned.** Each write operation that touches `auto_start_tunnels` leaves a file in `mcp-backups/`; clean them up manually.
+- **`edit_tunnel` interrupts the tunnel.** It must stop before editing, and other tunnels under the same service are briefly interrupted too, because the service restarts as a whole.
+- **Backups are never pruned.** Each write operation that touches `auto_start_tunnels` leaves a `config.json` snapshot in `mcp-backups/`; clean them up manually.
 
 ## License
 
