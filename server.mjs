@@ -27,7 +27,7 @@ const LOG_DIR = process.env.SAKURA_LOG_DIR || 'C:\\ProgramData\\SakuraFrpService
 const SERVICE_NAME = process.env.SAKURA_SERVICE || 'SakuraFrpService';
 const API_BASE = process.env.SAKURA_API_BASE || 'https://api.natfrp.com/v4';
 const HTTP_TIMEOUT_MS = Number(process.env.SAKURA_HTTP_TIMEOUT || 15000);
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '1.0.3';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

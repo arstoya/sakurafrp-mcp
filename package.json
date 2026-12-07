@@ -1,6 +1,6 @@
 {
   "name": "sakurafrp-mcp",
-  "version": "1.0.0",
+  "version": "1.0.3",
   "description": "MCP server for SakuraFrp: manage tunnels (create / edit / delete / start / stop), inspect nodes and traffic, and control the local launcher service",
   "type": "module",
   "main": "server.mjs",
